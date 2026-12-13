@@ -1,0 +1,481 @@
+// Measures the JKSH FX engines against what they should do. Run: dsp_tests [name] (eq, comp, limiter, loudness,
+// drive, echo, verb).
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include "../dsp/comp.h"
+#include "../dsp/drive.h"
+#include "../dsp/echo.h"
+#include "../dsp/eq.h"
+#include "../dsp/limiter.h"
+#include "../dsp/verb.h"
+
+using namespace jfx;
+
+static int failures = 0;
+static void check(bool ok, const char* what, double value = NAN) {
+  if (std::isnan(value)) std::printf("  %s %s\n", ok ? "PASS" : "FAIL", what);
+  else std::printf("  %s %s  (%.3f)\n", ok ? "PASS" : "FAIL", what, value);
+  if (!ok) ++failures;
+}
+static bool near(double a, double b, double tol) { return std::abs(a - b) <= tol; }
+
+constexpr double SR = 48000;
+
+static std::vector<float> sine(double f, double amp, int n, double phase = 0) {
+  std::vector<float> v(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) v[size_t(i)] = float(amp * std::sin(2 * kPi * f * i / SR + phase));
+  return v;
+}
+static double rms(const std::vector<float>& v, size_t from = 0, size_t to = 0) {
+  if (!to) to = v.size();
+  double e = 0;
+  for (size_t i = from; i < to; ++i) e += double(v[i]) * v[i];
+  return std::sqrt(e / double(to - from));
+}
+static double peak(const std::vector<float>& v, size_t from = 0) {
+  double p = 0;
+  for (size_t i = from; i < v.size(); ++i) p = std::max(p, double(std::abs(v[i])));
+  return p;
+}
+static bool finite(const std::vector<float>& v) {
+  for (float x : v) if (!std::isfinite(x)) return false;
+  return true;
+}
+// amplitude of one frequency (single-bin DFT over a whole number of cycles)
+static double tone_amp(const std::vector<float>& v, double f, size_t from, size_t n) {
+  double re = 0, im = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const double ph = 2 * kPi * f * double(i) / SR;
+    re += v[from + i] * std::cos(ph); im += v[from + i] * std::sin(ph);
+  }
+  return 2 * std::sqrt(re * re + im * im) / double(n);
+}
+// true peak of a signal, measured offline by 8x band-limited interpolation
+static double true_peak(const std::vector<float>& v, size_t from) {
+  double best = 0;
+  const int H = 32;
+  for (size_t m = from + H; m + H < v.size(); ++m)
+    for (int p = 0; p < 8; ++p) {
+      const double t = p / 8.0;
+      double s = 0;
+      for (int j = -H + 1; j <= H; ++j) {
+        const double x = j - t;
+        const double sinc = std::abs(x) < 1e-12 ? 1 : std::sin(kPi * x) / (kPi * x);
+        const double w = 0.5 + 0.5 * std::cos(kPi * x / H);
+        s += v[m + size_t(j)] * sinc * w;
+      }
+      best = std::max(best, std::abs(s));
+    }
+  return best;
+}
+
+// ---------- EQ ----------
+static double eq_gain_db(eq::Engine& e, double f, int nch = 2, bool side = false) {
+  const int n = int(SR);
+  auto a = sine(f, 0.1, n), b = side ? sine(f, -0.1, n) : a;
+  float* ch[2] = {a.data(), b.data()};
+  e.reset();
+  e.process(ch, nch, n);
+  return gain_to_db(rms(a, size_t(n / 2)) / (0.1 / std::sqrt(2.0)));
+}
+static void test_eq() {
+  std::printf("eq\n");
+  eq::Engine e;
+  e.prepare(SR);
+  eq::BandParams b;
+  b.on = true; b.type = eq::Bell; b.freq = 1000; b.gain = 6; b.q = 1;
+  e.set_band(0, b);
+  check(near(eq_gain_db(e, 1000), 6, 0.15), "bell +6 dB at its frequency", eq_gain_db(e, 1000));
+  check(near(eq_gain_db(e, 100), 0, 0.3), "bell leaves 100 Hz alone", eq_gain_db(e, 100));
+  {
+    bool ok = true;
+    for (double f : {200.0, 700.0, 1300.0, 5000.0})
+      ok &= near(eq_gain_db(e, f), gain_to_db(std::abs(eq::band_response(b, f, SR))), 0.1);
+    check(ok, "drawn curve = what you hear (bell)");
+  }
+  b.type = eq::LowCut; b.freq = 100; b.slope = 3; b.q = 0.7071;  // 24 dB/oct
+  e.set_band(0, b);
+  check(near(eq_gain_db(e, 100), -3, 0.3), "low cut 24 dB/oct: -3 dB at the corner", eq_gain_db(e, 100));
+  check(near(eq_gain_db(e, 50), -24.1, 1.0), "low cut 24 dB/oct: -24 dB an octave below", eq_gain_db(e, 50));
+  check(near(eq_gain_db(e, 2000), 0, 0.1), "low cut leaves highs alone", eq_gain_db(e, 2000));
+  b.type = eq::HighCut; b.freq = 1000; b.slope = 7;  // 96 dB/oct
+  e.set_band(0, b);
+  check(near(eq_gain_db(e, 2000), -96.3, 3), "high cut 96 dB/oct: -96 dB an octave above", eq_gain_db(e, 2000));
+  check(near(eq_gain_db(e, 1000), -3, 0.3), "high cut 96 dB/oct: -3 dB at the corner", eq_gain_db(e, 1000));
+  b.type = eq::HighCut; b.slope = 0;  // 6 dB/oct
+  e.set_band(0, b);
+  check(near(eq_gain_db(e, 4000), -12.3, 0.6), "high cut 6 dB/oct", eq_gain_db(e, 4000));
+  b.type = eq::Tilt; b.freq = 1000; b.gain = 6; b.q = 0.7071;
+  e.set_band(0, b);
+  check(near(eq_gain_db(e, 15000), 3, 0.4) && near(eq_gain_db(e, 40), -3, 0.4), "tilt +6: +3 dB top, -3 dB bottom");
+  b.type = eq::Bell; b.gain = 6; b.place = eq::Side; b.q = 1;
+  e.set_band(0, b);
+  check(near(eq_gain_db(e, 1000), 0, 0.05), "side band leaves a centred sound alone");
+  check(near(eq_gain_db(e, 1000, 2, true), 6, 0.15), "side band boosts the sides");
+  // 24 bands at once, swept wildly: stays finite, no runaway
+  eq::Engine e2;
+  e2.prepare(SR);
+  Rng rng(3);
+  std::vector<float> l(size_t(SR * 2)), r(l.size());
+  for (size_t i = 0; i < l.size(); ++i) { l[i] = 0.3f * rng.next(); r[i] = 0.3f * rng.next(); }
+  bool ok = true;
+  for (int blk = 0; blk < int(l.size()) / 256; ++blk) {
+    for (int k = 0; k < eq::kBands; ++k) {
+      eq::BandParams p;
+      p.on = rng.next() > -0.5f; p.type = int((rng.next() + 1) * 4) % eq::kTypes;
+      p.freq = 20 * std::pow(1000.0, (rng.next() + 1) / 2); p.gain = 18 * rng.next();
+      p.q = 0.1 * std::pow(180.0, (rng.next() + 1) / 2); p.slope = int((rng.next() + 1) * 4) % 8;
+      p.place = int((rng.next() + 1) * 2.5) % 5;
+      if (blk % 20 == 0) e2.set_band(k, p);
+    }
+    float* ch[2] = {l.data() + blk * 256, r.data() + blk * 256};
+    e2.process(ch, 2, 256);
+  }
+  ok = finite(l) && finite(r) && peak(l) < 1000;
+  check(ok, "24 bands swept wildly: finite, no runaway");
+  // turning a band on fades in (no jump)
+  eq::Engine e3;
+  e3.prepare(SR);
+  auto s = sine(1000, 0.5, 9600);
+  eq::BandParams g; g.on = false; g.type = eq::Bell; g.freq = 1000; g.gain = 18; g.q = 2;
+  e3.set_band(0, g);
+  float* c1[1] = {s.data()};
+  e3.process(c1, 1, 4800);
+  g.on = true; e3.set_band(0, g);
+  float* c2[1] = {s.data() + 4800};
+  e3.process(c2, 1, 4800);
+  double maxstep = 0;
+  for (size_t i = 4801; i < 4800 + 48; ++i) maxstep = std::max(maxstep, double(std::abs(s[i] - s[i - 1])));
+  check(maxstep < 0.2, "turning a band on fades in", maxstep);
+}
+
+// ---------- compressor ----------
+static void test_comp() {
+  std::printf("comp\n");
+  for (int style = 0; style < comp::kStyles; ++style) {
+    comp::Engine c;
+    c.prepare(SR, 512);
+    comp::Params p;
+    p.threshold = -20; p.ratio = 4; p.knee_db = 0; p.attack_ms = 1; p.release_ms = 200; p.style = style;
+    c.set(p);
+    auto a = sine(1000, 1.0, int(SR)), b = a;
+    float* ch[2] = {a.data(), b.data()};
+    c.process(ch, 2, nullptr, 0, int(a.size()));
+    const double out = gain_to_db(peak(a, size_t(SR / 2)));
+    const char* names[] = {"Clean", "Punch", "Glue", "Opto", "Vintage"};
+    char what[96];
+    std::snprintf(what, sizeof what, "%s: 0 dB in, threshold -20, ratio 4 -> about -15 dB out", names[style]);
+    check(near(out, -15, 2.0) && finite(a), what, out);
+  }
+  {  // attack time
+    comp::Engine c;
+    c.prepare(SR, 512);
+    comp::Params p;
+    p.threshold = -30; p.ratio = 100; p.knee_db = 0; p.attack_ms = 10; p.release_ms = 100;
+    c.set(p);
+    std::vector<float> a(size_t(SR / 2), 0.0f);
+    for (size_t i = size_t(SR / 10); i < a.size(); ++i) a[i] = 1.0f;  // DC step from silence to 0 dB
+    float* ch[1] = {a.data()};
+    c.process(ch, 1, nullptr, 0, int(a.size()));
+    // gain reduction aims for -30 dB; after one attack time it should be ~63% of the way (-19 dB)
+    const double at = gain_to_db(a[size_t(SR / 10 + SR * 0.010)]);
+    check(near(at, -19, 2), "attack: 63% of the reduction after the attack time", at);
+  }
+  {  // ratio 1 and mix 0 leave the sound untouched
+    comp::Engine c;
+    c.prepare(SR, 512);
+    comp::Params p; p.ratio = 1; c.set(p);
+    auto a = sine(440, 0.9, 4800), ref = a;
+    float* ch[1] = {a.data()};
+    c.process(ch, 1, nullptr, 0, 4800);
+    double diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff = std::max(diff, double(std::abs(a[i] - ref[i])));
+    check(diff < 1e-6, "ratio 1: untouched");
+    p.ratio = 10; p.threshold = -40; p.mix = 0; c.reset(); c.set(p);
+    a = ref;
+    c.process(ch, 1, nullptr, 0, 4800);
+    diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff = std::max(diff, double(std::abs(a[i] - ref[i])));
+    check(diff < 1e-6, "mix 0: untouched");
+  }
+  {  // lookahead: output delayed by exactly the reported latency
+    comp::Engine c;
+    c.prepare(SR, 512);
+    comp::Params p; p.ratio = 1; p.lookahead_ms = 5; c.set(p);
+    std::vector<float> a(4800, 0.0f);
+    a[100] = 1;
+    float* ch[1] = {a.data()};
+    c.process(ch, 1, nullptr, 0, 4800);
+    check(c.latency() == 240 && near(a[size_t(100 + c.latency())], 1, 1e-6), "lookahead: delay = reported latency");
+  }
+  {  // external sidechain: quiet main signal ducked by a loud key
+    comp::Engine c;
+    c.prepare(SR, 512);
+    comp::Params p; p.threshold = -30; p.ratio = 10; p.knee_db = 0; c.set(p);
+    auto a = sine(200, 0.1, int(SR)), key = sine(60, 1.0, int(SR));
+    float* ch[1] = {a.data()};
+    const float* sc[1] = {key.data()};
+    c.process(ch, 1, sc, 1, int(SR));
+    check(gain_to_db(peak(a, size_t(SR / 2))) < -40, "external sidechain ducks the main signal");
+  }
+}
+
+// ---------- limiter ----------
+static void test_limiter() {
+  std::printf("limiter\n");
+  for (bool tp : {false, true}) {
+    limiter::Engine L;
+    L.prepare(SR);
+    limiter::Params p; p.ceiling_db = -1; p.input_db = 12; p.true_peak = tp; p.lookahead_ms = 1.5;
+    L.set(p);
+    Rng rng(9);
+    std::vector<float> a(size_t(SR * 3)), b(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {  // drums-like: noise bursts plus a loud high sine
+      const double env = std::exp(-double(i % 12000) / 2000.0);
+      a[i] = float(0.5 * rng.next() * env + 0.3 * std::sin(2 * kPi * 9000 * double(i) / SR));
+      b[i] = float(0.5 * rng.next() * env + 0.3 * std::sin(2 * kPi * 11000 * double(i) / SR + 1));
+    }
+    for (size_t pos = 0; pos < a.size(); pos += 512) {
+      const int m = int(std::min<size_t>(512, a.size() - pos));
+      float* ch[2] = {a.data() + pos, b.data() + pos};
+      L.process(ch, 2, m);
+    }
+    const double sp = gain_to_db(std::max(peak(a, 4800), peak(b, 4800)));
+    check(sp <= -1.0 + 1e-4, tp ? "true peak on: samples never above the ceiling" : "samples never above the ceiling", sp);
+    if (tp) {
+      const double t = gain_to_db(std::max(true_peak(a, 4800), true_peak(b, 4800)));
+      check(t <= -1.0 + 0.3, "true peak on: true peak within 0.3 dB of the ceiling", t);
+    }
+  }
+  {  // below the ceiling: bit-identical, just delayed
+    limiter::Engine L;
+    L.prepare(SR);
+    limiter::Params p; p.ceiling_db = -0.1; L.set(p);
+    auto a = sine(1000, 0.5, 9600), ref = a;
+    float* ch[1] = {a.data()};
+    L.process(ch, 1, 9600);
+    const int D = L.latency();
+    double diff = 0;
+    for (size_t i = size_t(D); i < a.size(); ++i) diff = std::max(diff, double(std::abs(a[i] - ref[i - size_t(D)])));
+    check(diff < 1e-6, "below the ceiling: untouched (delayed by the latency)", diff);
+  }
+  {  // a steady loud sine is turned down cleanly (no distortion)
+    limiter::Engine L;
+    L.prepare(SR);
+    limiter::Params p; p.ceiling_db = -6; p.true_peak = false; p.release_ms = 100; L.set(p);
+    auto a = sine(1000, 1.0, int(SR));
+    float* ch[1] = {a.data()};
+    L.process(ch, 1, int(SR));
+    const double fund = tone_amp(a, 1000, 24000, 24000), h3 = tone_amp(a, 3000, 24000, 24000);
+    check(near(gain_to_db(fund), -6, 0.3), "steady sine limited to the ceiling", gain_to_db(fund));
+    check(h3 / fund < 0.003, "steady sine: distortion below 0.3%", h3 / fund * 100);
+  }
+}
+
+static void test_loudness() {
+  std::printf("loudness\n");
+  limiter::Loudness m;
+  m.prepare(SR);
+  const double a = db_to_gain(-23);
+  auto l = sine(1000, a, int(SR * 10)), r = l;
+  for (size_t pos = 0; pos < l.size(); pos += 480) {
+    const float* ch[2] = {l.data() + pos, r.data() + pos};
+    m.process(ch, 2, 480);
+  }
+  check(near(m.integrated(), -23, 0.1), "1 kHz stereo sine at -23 dBFS reads -23 LUFS (EBU R128)", m.integrated());
+  check(near(m.momentary(), -23, 0.1) && near(m.short_term(), -23, 0.1), "momentary and short-term agree");
+  // the gate: silence after the tone doesn't pull the integrated value down
+  std::vector<float> z(size_t(SR * 10), 0.0f);
+  for (size_t pos = 0; pos < z.size(); pos += 480) {
+    const float* ch[2] = {z.data() + pos, z.data() + pos};
+    m.process(ch, 2, 480);
+  }
+  check(near(m.integrated(), -23, 0.1), "silence is gated out of the integrated loudness", m.integrated());
+}
+
+// ---------- drive ----------
+static void test_drive() {
+  std::printf("drive\n");
+  const double f = 1000;
+  for (int style = 0; style < drive::kStyles; ++style) {
+    drive::Shaper s;
+    s.prepare(SR);
+    s.set(style, 18);
+    auto a = sine(f, 0.5, int(SR));
+    float* ch[1] = {a.data()};
+    s.process(ch, 1, int(SR));
+    const double h1 = tone_amp(a, f, 24000, 24000), h2 = tone_amp(a, 2 * f, 24000, 24000),
+                 h3 = tone_amp(a, 3 * f, 24000, 24000);
+    const char* names[] = {"Tube", "Tape", "Transistor", "Fuzz"};
+    char what[96];
+    std::snprintf(what, sizeof what, "%s: finite, saturates (3rd harmonic present)", names[style]);
+    check(finite(a) && h3 / h1 > 0.01, what, h3 / h1);
+    if (style == drive::Tube) check(h2 / h1 > 0.02, "Tube: even (2nd) harmonic present", h2 / h1);
+    if (style == drive::Transistor) check(h2 / h1 < 0.001, "Transistor: symmetric (no 2nd harmonic)", h2 / h1);
+  }
+  {  // quiet signals pass almost clean
+    drive::Shaper s;
+    s.prepare(SR);
+    s.set(drive::Tape, 0);
+    auto a = sine(f, 0.01, int(SR));
+    float* ch[1] = {a.data()};
+    s.process(ch, 1, int(SR));
+    check(near(gain_to_db(tone_amp(a, f, 24000, 24000) / 0.01), 0, 0.3), "quiet signal at 0 dB drive: level kept");
+  }
+  check(drive::curve_gain(drive::Tube, 4) > 0.5, "auto-gain curve measured");
+}
+
+// ---------- echo ----------
+static void test_echo() {
+  std::printf("echo\n");
+  echo::Engine e;
+  e.prepare(SR);
+  echo::Params p;
+  p.time_ms = 100; p.feedback = 0.5; p.mix = 1; p.wow = 0; p.flutter = 0; p.drive = 0; p.low_cut = 20; p.high_cut = 22000;
+  e.set(p);
+  std::vector<float> l(size_t(SR), 0.0f), r(l.size(), 0.0f);
+  l[0] = r[0] = 0.5f;
+  float* ch[2] = {l.data(), r.data()};
+  e.process(ch, 2, int(SR));
+  size_t first = 0;
+  for (size_t i = 1; i < l.size(); ++i) if (std::abs(l[i]) > std::abs(l[first])) first = i;
+  check(first == 4800, "first echo exactly 100 ms later", double(first));
+  // loudness of the repeats: a 5 ms 1 kHz burst
+  e.reset(); e.set(p);
+  std::fill(l.begin(), l.end(), 0.0f); std::fill(r.begin(), r.end(), 0.0f);
+  for (size_t i = 0; i < 240; ++i) l[i] = r[i] = float(0.5 * std::sin(2 * kPi * 1000 * double(i) / SR));
+  e.process(ch, 2, int(SR));
+  const double ratio = rms(l, 9600, 9840) / std::max(1e-9, rms(l, 4800, 5040));
+  check(ratio > 0.4 && ratio < 0.55, "feedback 50%: second echo about half as loud", ratio);
+  {  // ping-pong: first echo left, second right
+    echo::Engine pp;
+    pp.prepare(SR);
+    p.ping_pong = true; p.width = 1;
+    pp.set(p);
+    std::vector<float> a(size_t(SR), 0.0f), b(a.size(), 0.0f);
+    a[0] = b[0] = 0.5f;
+    float* c2[2] = {a.data(), b.data()};
+    pp.process(c2, 2, int(SR));
+    check(std::abs(a[4800]) > 10 * std::abs(b[4800]) && std::abs(b[9600]) > 10 * std::abs(a[9600]),
+          "ping-pong: repeats alternate left / right");
+  }
+  {  // feedback past 100% with drive and wobble: loud but bounded
+    echo::Engine hot;
+    hot.prepare(SR);
+    echo::Params q; q.time_ms = 50; q.feedback = 1.1; q.drive = 0.6; q.mix = 1; q.wow = 1; q.flutter = 1;
+    hot.set(q);
+    Rng rng(5);
+    std::vector<float> a(size_t(SR * 20)), b(a.size());
+    for (size_t i = 0; i < 4800; ++i) { a[i] = rng.next(); b[i] = rng.next(); }
+    for (size_t pos = 0; pos < a.size(); pos += 512) {
+      float* c3[2] = {a.data() + pos, b.data() + pos};
+      hot.process(c3, 2, int(std::min<size_t>(512, a.size() - pos)));
+    }
+    check(finite(a) && peak(a) < 4, "feedback 110%: self-oscillates but stays bounded", peak(a));
+  }
+  {  // time changes glide (tape) instead of clicking
+    echo::Engine g;
+    g.prepare(SR);
+    echo::Params q; q.time_ms = 200; q.feedback = 0; q.mix = 1; q.wow = 0; q.flutter = 0; q.low_cut = 20;
+    g.set(q);
+    auto a = sine(300, 0.5, int(SR)), b = a;
+    float* c4[2] = {a.data(), b.data()};
+    g.process(c4, 2, 24000);
+    q.time_ms = 50; g.set(q);
+    float* c5[2] = {a.data() + 24000, b.data() + 24000};
+    g.process(c5, 2, 24000);
+    double maxstep = 0;
+    for (size_t i = 24001; i < a.size(); ++i) maxstep = std::max(maxstep, double(std::abs(a[i] - a[i - 1])));
+    check(maxstep < 0.12, "changing the time glides (no click)", maxstep);
+  }
+}
+
+// ---------- reverb ----------
+static double rt60(const std::vector<float>& l) {
+  // Schroeder backward integration; slope between -5 and -25 dB, extrapolated to 60 dB
+  std::vector<double> edc(l.size());
+  double acc = 0;
+  for (size_t i = l.size(); i-- > 0;) { acc += double(l[i]) * l[i]; edc[i] = acc; }
+  const double e0 = edc[0];
+  double t5 = -1, t25 = -1;
+  for (size_t i = 0; i < edc.size(); ++i) {
+    const double db = 10 * std::log10(edc[i] / e0);
+    if (t5 < 0 && db <= -5) t5 = double(i) / SR;
+    if (t25 < 0 && db <= -25) { t25 = double(i) / SR; break; }
+  }
+  return (t25 - t5) * 3;
+}
+static void test_verb() {
+  std::printf("verb\n");
+  for (int mode = 0; mode < verb::kModes; ++mode)
+    for (double decay : {0.8, 3.0}) {
+      verb::Engine v;
+      v.prepare(SR);
+      verb::Params p; p.mode = mode; p.decay_s = decay; p.mix = 1; p.damp_hz = 20000; p.low_cut = 20;
+      p.high_cut = 20000; p.predelay_ms = 0; p.mod = 0.2;
+      v.set(p);
+      std::vector<float> l(size_t(SR * (decay * 2.5 + 0.5)), 0.0f), r(l.size(), 0.0f);
+      l[0] = r[0] = 1;
+      float* ch[2] = {l.data(), r.data()};
+      v.process(ch, 2, int(l.size()));
+      const double t = rt60(l);
+      const char* names[] = {"Room", "Hall", "Plate"};
+      char what[96];
+      std::snprintf(what, sizeof what, "%s: decay %.1f s measured within 20%%", names[mode], decay);
+      check(finite(l) && near(t / decay, 1, 0.2), what, t);
+      if (decay > 1) {
+        double lr = 0, ll = 0, rr = 0;
+        for (size_t i = size_t(SR * 0.2); i < size_t(SR * 1.2); ++i) { lr += l[i] * r[i]; ll += l[i] * l[i]; rr += r[i] * r[i]; }
+        std::snprintf(what, sizeof what, "%s: wide stereo tail (L/R correlation < 0.3)", names[mode]);
+        check(std::abs(lr / std::sqrt(ll * rr)) < 0.3, what, lr / std::sqrt(ll * rr));
+      }
+    }
+  {  // level: an impulse's tail is in the same range as the dry sound (no huge jump when mixing in)
+    verb::Engine v;
+    v.prepare(SR);
+    verb::Params p; p.mix = 1; p.decay_s = 2; v.set(p);
+    Rng rng(4);
+    std::vector<float> l(size_t(SR * 3)), r(l.size());
+    for (size_t i = 0; i < l.size(); ++i) { l[i] = 0.3f * rng.next(); r[i] = 0.3f * rng.next(); }
+    const double in = rms(l);
+    float* ch[2] = {l.data(), r.data()};
+    v.process(ch, 2, int(l.size()));
+    const double ratio = gain_to_db(rms(l, size_t(SR)) / in);
+    check(near(ratio, 0, 8), "wet level within 8 dB of the dry level (noise in)", ratio);
+  }
+  {  // 20 s decay, long noise: bounded
+    verb::Engine v;
+    v.prepare(SR);
+    verb::Params p; p.mix = 1; p.decay_s = 20; p.damp_hz = 20000; p.mode = verb::Plate; v.set(p);
+    Rng rng(8);
+    std::vector<float> l(size_t(SR * 10)), r(l.size());
+    for (size_t i = 0; i < l.size(); ++i) { l[i] = 0.5f * rng.next(); r[i] = 0.5f * rng.next(); }
+    float* ch[2] = {l.data(), r.data()};
+    v.process(ch, 2, int(l.size()));
+    check(finite(l) && peak(l) < 20, "20 s decay with constant noise stays bounded", peak(l));
+  }
+  {  // mix 0: dry
+    verb::Engine v;
+    v.prepare(SR);
+    verb::Params p; p.mix = 0; v.set(p);
+    auto a = sine(500, 0.5, 4800), ref = a;
+    float* ch[1] = {a.data()};
+    v.process(ch, 1, 4800);
+    double diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff = std::max(diff, double(std::abs(a[i] - ref[i])));
+    check(diff < 1e-6, "mix 0: untouched");
+  }
+}
+
+int main(int argc, char** argv) {
+  const std::string only = argc > 1 ? argv[1] : "";
+  const std::pair<const char*, std::function<void()>> tests[] = {
+      {"eq", test_eq}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
+  for (const auto& t : tests)
+    if (only.empty() || only == t.first) t.second();
+  std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
+  return failures ? 1 : 0;
+}
