@@ -570,6 +570,10 @@ static void test_deess() {
     g_loud = de_run(e, 8000, db_to_gain(-10), 300, db_to_gain(-10), &dummy);
     g_quiet = de_run(e, 8000, db_to_gain(-40), 300, db_to_gain(-40), &dummy);
     check(g_loud < -4 && std::abs(g_loud - g_quiet) < 0.5, "relative: same reduction on a loud and a quiet take", g_quiet);
+    std::vector<float> z(4800, 0.0f), z2(4800, 0.0f);
+    float* zc[2] = {z.data(), z2.data()};
+    e.reset();
+    check(e.process(zc, 2, 4800) > -0.01f, "relative: silence is not turned down");
   }
   {  // at rest the output is exactly the input (split complement), and lookahead is reported and real
     deess::Params q = p; q.threshold = 0; q.lookahead_ms = 2;
