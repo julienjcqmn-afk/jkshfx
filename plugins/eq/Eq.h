@@ -3,6 +3,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include "../../common/Fx.h"
 #include "../../dsp/eq.h"
+#include "../../dsp/eqmatch.h"
 
 namespace jksh::eqp {
 
@@ -33,7 +34,8 @@ class Processor : public FxProcessor {
   juce::AudioProcessorEditor* createEditor() override;
   jfx::eq::BandParams band(int i) const;
   double rate() const { return rate_; }
-  Tap pre, post;
+  Tap pre, post, sc;                // spectra: before / after the EQ, and the sidechain (EQ match reference)
+  std::atomic<bool> matching{false};  // EQ match is listening: keep the "before" spectrum coming
   std::array<std::atomic<float>, jfx::eq::kBands> moved{};
   std::atomic<int> listen{-1};      // band being listened to on its own (set by the editor; not saved)
   std::atomic<float> auto_db{0};    // auto gain's correction right now  // each band's dynamic move right now (dB), for the display

@@ -93,7 +93,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
   if (n == 0 || nch <= 0) return;
   meter_in(main, nch);
   float* ch[2] = {main.getWritePointer(0), nch > 1 ? main.getWritePointer(1) : nullptr};
-  if (index("analyzer") == 2) pre.push(ch[0], ch[1], n);
+  if (index("analyzer") == 2 || matching.load(std::memory_order_relaxed)) pre.push(ch[0], ch[1], n);
   for (int b = 0; b < eq::kBands; ++b) engine_.set_band(b, band(b));
   engine_.set_output_db(value("output"));
   engine_.set_auto_gain(on("autogain"));
@@ -104,6 +104,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     auto sc = getBusBuffer(buffer, true, 1);
     sch = std::min(2, sc.getNumChannels());
     for (int c = 0; c < sch; ++c) side[c] = sc.getReadPointer(c);
+    if (sch > 0 && matching.load(std::memory_order_relaxed)) this->sc.push(side[0], sch > 1 ? side[1] : nullptr, n);
   }
   engine_.process(ch, nch, n, sch ? side : nullptr, sch);
   if (engine_.latency() != getLatencySamples()) setLatencySamples(engine_.latency());
@@ -123,8 +124,19 @@ class Display : public juce::Component {
     work_.resize(kFft * 2);
     spec_post_.assign(kPoints, -120.0f);
     spec_pre_.assign(kPoints, -120.0f);
+    match_.setTooltip("EQ match: send the reference track to JKSH EQ's sidechain, play both, then Apply");
+    match_.onClick = [this] { if (learning_) match_apply(); else match_start(); };
+    cancel_.onClick = [this] { match_stop(); };
+    addAndMakeVisible(match_);
+    addChildComponent(cancel_);
+    match_buttons();
   }
-  void resized() override { plot_ = getLocalBounds().toFloat().reduced(34, 14).withTrimmedBottom(10); }
+  ~Display() override { p_.matching.store(false); }
+  void resized() override {
+    plot_ = getLocalBounds().toFloat().reduced(34, 14).withTrimmedBottom(10);
+    match_.setBounds(int(plot_.getRight()) - 116, int(plot_.getY()) + 6, 110, 24);
+    cancel_.setBounds(match_.getX() - 76, match_.getY(), 70, 24);
+  }
   int selected() const { return selected_; }
   void select(int b) {
     if (b == selected_) return;
@@ -133,6 +145,8 @@ class Display : public juce::Component {
     repaint();
   }
   void update_spectrum() {
+    match_tick();
+    if (note_ticks_ > 0) --note_ticks_;
     const int mode = p_.index("analyzer");
     if (mode >= 1) analyse(p_.post, spec_post_);
     if (mode == 2) analyse(p_.pre, spec_pre_);
@@ -300,6 +314,19 @@ class Display : public juce::Component {
       g.setColour(text);
       g.setFont(juce::FontOptions(12.0f));
       g.drawText(s, box, juce::Justification::centred);
+    }
+    if (learning_ || note_ticks_ > 0) {  // EQ match status
+      juce::String msg = match_note_;
+      if (learning_)
+        msg = match_frames_ > 0 ? "Listening to your track and the reference... play the busiest part, then Apply"
+              : match_ticks_ > 90 ? "No reference heard: send the reference track to JKSH EQ's sidechain input and play"
+                                  : "Play your track, with the reference on JKSH EQ's sidechain input";
+      g.setColour(bg.withAlpha(0.85f));
+      const auto box = juce::Rectangle<float>(plot_.getX() + 8, plot_.getY() + 6, plot_.getWidth() - 220, 24);
+      g.fillRoundedRectangle(box, 4);
+      g.setColour(text);
+      g.setFont(juce::FontOptions(12.5f));
+      g.drawText(msg, box.reduced(8, 0), juce::Justification::centredLeft);
     }
     if (count_on() == 0) {
       g.setColour(dim);
@@ -471,6 +498,13 @@ class Display : public juce::Component {
                     });
   }
   void analyse(const Tap& tap, std::vector<float>& out) {
+    raw_spectrum(tap, raw_);
+    for (int i = 0; i < kPoints; ++i) {
+      const float v = raw_[size_t(i)];
+      out[size_t(i)] = v > out[size_t(i)] ? v : std::max(v, out[size_t(i)] - 1.5f);  // fall ~45 dB/s
+    }
+  }
+  void raw_spectrum(const Tap& tap, std::vector<float>& out) {
     tap.latest(work_.data(), kFft);
     for (int i = 0; i < kFft; ++i) work_[size_t(i)] *= window_[size_t(i)];
     std::fill(work_.begin() + kFft, work_.end(), 0.0f);
@@ -484,11 +518,72 @@ class Display : public juce::Component {
       for (int k = b0; k <= b1; ++k) mag = std::max(mag, work_[size_t(k)]);
       // amplitude of a full-scale sine reads 0 dB; tilt +4.5 dB/oct (around 1 kHz) so music looks level
       double db = gain_to_db(mag * 4.0 / kFft) + 4.5 * std::log2(f_of_point(i) / 1000.0);
-      const float v = float(std::max(-120.0, db));
-      out[size_t(i)] = v > out[size_t(i)] ? v : std::max(v, out[size_t(i)] - 1.5f);  // fall ~45 dB/s
+      out[size_t(i)] = float(std::max(-120.0, db));
     }
   }
 
+  // ---- EQ match: average the track (before the EQ) and the reference (sidechain), then fit bands ----
+  void match_start() {
+    acc_t_.assign(kPoints, 0.0); acc_r_.assign(kPoints, 0.0);
+    match_frames_ = 0; match_ticks_ = 0;
+    p_.matching.store(true);
+    learning_ = true;
+    match_buttons();
+  }
+  void match_stop() { learning_ = false; p_.matching.store(false); match_buttons(); repaint(); }
+  void match_tick() {
+    if (!learning_) return;
+    ++match_ticks_;
+    std::vector<float> t(kPoints), r(kPoints);
+    raw_spectrum(p_.pre, t);
+    raw_spectrum(p_.sc, r);
+    double et = 0, er = 0;
+    for (int i = 0; i < kPoints; ++i) { et += db_to_gain(t[size_t(i)]); er += db_to_gain(r[size_t(i)]); }
+    if (gain_to_db(et / kPoints) > -75 && gain_to_db(er / kPoints) > -75) {  // both playing
+      for (int i = 0; i < kPoints; ++i) {
+        acc_t_[size_t(i)] += std::pow(10.0, t[size_t(i)] / 10);
+        acc_r_[size_t(i)] += std::pow(10.0, r[size_t(i)] / 10);
+      }
+      ++match_frames_;
+    }
+    match_buttons();
+  }
+  void match_apply() {
+    if (match_frames_ < 30) return;
+    std::vector<double> fr(kPoints), diff(kPoints);
+    for (int i = 0; i < kPoints; ++i) {
+      fr[size_t(i)] = f_of_point(i);
+      diff[size_t(i)] = 10 * std::log10(std::max(acc_r_[size_t(i)], 1e-20) / std::max(acc_t_[size_t(i)], 1e-20));
+    }
+    std::vector<int> free;
+    for (int b = 0; b < eq::kBands; ++b) if (!p_.band(b).on) free.push_back(b);
+    const auto m = eq::match_bands(fr, diff, std::min<int>(8, int(free.size())), p_.rate());
+    for (size_t k = 0; k < m.bands.size(); ++k) {
+      const int b = free[k];
+      const auto& mb = m.bands[k];
+      set_gesture(b, "type", float(eq::Bell)); set_gesture(b, "freq", float(mb.freq)); set_gesture(b, "gain", float(mb.gain));
+      set_gesture(b, "q", float(mb.q)); set_gesture(b, "place", float(eq::Stereo)); set_gesture(b, "dyn", 0);
+      set_gesture(b, "on", 1);
+    }
+    match_note_ = m.bands.empty() ? juce::String("Already a close match: no bands needed.")
+                                  : "Added " + juce::String(int(m.bands.size())) + " bands (adjust or remove them as you like).";
+    note_ticks_ = 150;
+    match_stop();
+  }
+  void match_buttons() {
+    const double secs = match_frames_ / 30.0;
+    match_.setButtonText(!learning_ ? juce::String("Match") : match_frames_ < 30 ? juce::String("Listening...")
+                                                            : "Apply (" + juce::String(int(secs)) + " s)");
+    match_.setEnabled(!learning_ || match_frames_ >= 30);
+    cancel_.setVisible(learning_);
+  }
+
+  juce::TextButton match_, cancel_{"Cancel"};
+  bool learning_ = false;
+  std::vector<double> acc_t_, acc_r_;
+  std::vector<float> raw_ = std::vector<float>(size_t(kPoints), -120.0f);
+  int match_frames_ = 0, match_ticks_ = 0, note_ticks_ = 0;
+  juce::String match_note_;
   Processor& p_;
   Look& look_;
   std::function<void(int)> on_select_;

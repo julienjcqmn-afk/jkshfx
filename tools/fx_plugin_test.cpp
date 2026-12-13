@@ -289,6 +289,27 @@ int main(int argc, char** argv) {
          run(p, sine(4800, 1000, 0.1f, sr), 512);
          check(p.getLatencySamples() == 0, "spectral off: no latency", p.getLatencySamples());
          check(p.getBusCount(true) == 2, "offers a sidechain input");
+         {  // EQ match plumbing: with the sidechain connected and Match listening, the reference reaches its spectrum tap
+           auto& eqp = dynamic_cast<eqp::Processor&>(p);
+           juce::AudioProcessor::BusesLayout l = p.getBusesLayout();
+           l.inputBuses.getReference(1) = juce::AudioChannelSet::stereo();
+           const bool sc_ok = p.setBusesLayout(l);
+           p.prepareToPlay(sr, 512);
+           eqp.matching.store(true);
+           const uint32_t before = eqp.sc.written.load(), pre_before = eqp.pre.written.load();
+           juce::AudioBuffer<float> in(4, 9600);
+           in.clear();
+           auto ns = noise(9600, 0.3f);
+           in.copyFrom(2, 0, ns, 0, 0, 9600); in.copyFrom(3, 0, ns, 1, 0, 9600);  // reference on the sidechain
+           in.copyFrom(0, 0, ns, 0, 0, 9600); in.copyFrom(1, 0, ns, 1, 0, 9600);
+           run(p, in, 512);
+           eqp.matching.store(false);
+           check(sc_ok && eqp.sc.written.load() - before == 9600 && eqp.pre.written.load() - pre_before == 9600,
+                 "EQ match: track and sidechain reference reach the analyser");
+           l.inputBuses.getReference(1) = juce::AudioChannelSet::disabled();
+           p.setBusesLayout(l);
+           p.prepareToPlay(sr, 512);
+         }
          set_param(p, "b1_on", 0);
          p.prepareToPlay(sr, 512);
        }},

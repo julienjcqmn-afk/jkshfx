@@ -8,6 +8,7 @@
 #include "../dsp/drive.h"
 #include "../dsp/echo.h"
 #include "../dsp/eq.h"
+#include "../dsp/eqmatch.h"
 #include "../dsp/limiter.h"
 #include "../dsp/verb.h"
 
@@ -344,6 +345,26 @@ static void test_eq_extras() {
     const double at = eq_gain_db(e, 1000), away = eq_gain_db(e, 6000);
     check(near(at, 0, 1) && away < -20, "listen: the band's frequency passes, 6 kHz is filtered out", away);
   }
+}
+
+static void test_eq_match() {
+  // the "reference minus track" difference made by three known bands: the fit must rebuild it closely
+  std::vector<double> fr, diff;
+  eq::BandFilter f1, f2, f3;
+  f1.design(eq::Bell, 200, 4, 1, 1, SR);
+  f2.design(eq::Bell, 3000, -5, 2, 1, SR);
+  f3.design(eq::HighShelf, 9000, 3, 0.7, 1, SR);
+  for (int i = 0; i < 400; ++i) {
+    const double f = 20 * std::pow(1000.0, i / 399.0);
+    fr.push_back(f);
+    diff.push_back(gain_to_db(std::abs(f1.response(f, SR) * f2.response(f, SR) * f3.response(f, SR))) + 2.0);  // +2: level
+  }
+  const auto m = eq::match_bands(fr, diff, 8, SR);
+  std::printf("    %d bands, biggest difference left %.2f dB\n", int(m.bands.size()), m.residual_db);
+  check(!m.bands.empty() && m.bands.size() <= 8 && m.residual_db < 1.0, "EQ match: rebuilds a 3-band difference within 1 dB", m.residual_db);
+  // a flat difference (only a level change) needs no bands
+  std::vector<double> flat(fr.size(), 5.0);
+  check(eq::match_bands(fr, flat, 8, SR).bands.empty(), "EQ match: a pure level difference adds no bands");
 }
 
 static void test_comp() {
@@ -687,7 +708,7 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
     if (only.empty() || only == t.first) t.second();
