@@ -166,13 +166,14 @@ class Engine {
           }
         }
       }
-      for (int c = 0; c < nch; ++c) {
-        Smoothed o = out_;
-        for (int i = 0; i < m; ++i) ch[c][pos + i] *= float(o.next());
-        if (c == nch - 1) out_ = o;
-      }
     }
     spectral(ch, nch, n, sc, nsc);
+    // output volume last (so it never changes what the dynamics hear)
+    for (int c = 0; c < nch; ++c) {
+      Smoothed o = out_;
+      for (int i = 0; i < n; ++i) ch[c][i] *= float(o.next());
+      if (c == nch - 1) out_ = o;
+    }
   }
 
  private:
@@ -240,7 +241,8 @@ class Engine {
     for (int i = 0; i < eq::kBands; ++i) {
       const Band& b = bands_[size_t(i)];
       spec::BandSpec s;
-      s.on = want && b.want.on && b.want.dyn && b.want.spec && can_spec(b.cur.type) && b.active();
+      s.on = want && b.active() && b.want.dyn && b.want.spec && can_spec(b.cur.type);
+      s.amount = b.mix.value;  // fades with the band when it's switched off or on
       s.shape = b.cur.type == LowShelf ? spec::LowShelf : b.cur.type == HighShelf ? spec::HighShelf : spec::Bell;
       s.place = b.cur.place; s.sidechain = b.want.sidechain;
       s.freq = b.cur.freq; s.q = b.cur.q; s.thr = b.want.thr; s.range = b.want.range;

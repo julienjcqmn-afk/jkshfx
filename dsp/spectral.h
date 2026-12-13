@@ -65,6 +65,7 @@ struct BandSpec {
   int shape = Bell, place = Stereo;
   bool sidechain = false;
   double freq = 1000, q = 1, thr = -30, range = -6, att_ms = 10, rel_ms = 100;
+  double amount = 1;  // 0..1: the band fading in or out
 };
 
 class Stage {
@@ -159,7 +160,7 @@ class Stage {
     const double binhz = sr_ / n_;
     for (auto& b : bands_) {
       const BandSpec& s = b.want;
-      if (!s.on || (s.sidechain && !has_sc_)) {  // resting band: let go of its levels
+      if (!s.on || (s.sidechain && !has_sc_) || (!stereo && s.place == Side)) {  // resting band: let go of its levels
         if (b.moved != 0) { std::fill(b.env.begin(), b.env.end(), -120.0); b.moved = 0; }
         continue;
       }
@@ -167,12 +168,12 @@ class Stage {
         const Svf::Type t = s.shape == LowShelf ? Svf::LowShelf : s.shape == HighShelf ? Svf::HighShelf : Svf::Bell;
         const Analog2 an = Analog2::make(t, s.freq, s.q, -12);
         for (int k = 0; k < bins_; ++k)
-          b.weight[size_t(k)] = std::clamp(10 * std::log10(an.mag2(std::max(k, 1) * binhz)) / -12.0, 0.0, 1.0);
+          b.weight[size_t(k)] = std::clamp(10 * std::log10(an.mag2(k * binhz)) / -12.0, 0.0, 1.0);
         b.wfreq = s.freq; b.wq = s.q; b.wshape = s.shape;
       }
       const double ac = std::exp(-hop_ / (std::max(s.att_ms, 0.1) * 0.001 * sr_));
       const double rc = std::exp(-hop_ / (std::max(s.rel_ms, 1.0) * 0.001 * sr_));
-      std::vector<double>& g = !stereo ? (s.place == Side ? tmp_ : gL_)
+      std::vector<double>& g = !stereo ? gL_
                                : s.place == Left ? gL_ : s.place == Right ? gR_ : s.place == Mid ? gM_ : s.place == Side ? gS_ : gL_;
       if (stereo && (s.place == Mid || s.place == Side)) ms = true;
       double deepest = 0;
@@ -192,7 +193,7 @@ class Stage {
         }
         const double lv = 20 * std::log10(std::max(mag * level_norm_, 1e-9));
         env = lv + (env - lv) * (lv > env ? ac : rc);
-        const double m = w * dyn_move(env, s.thr, s.range);
+        const double m = s.amount * w * dyn_move(env, s.thr, s.range);
         g[size_t(k)] += m;
         if (s.place == Stereo && stereo) gR_[size_t(k)] += m;
         if (std::abs(m) > std::abs(deepest)) deepest = m;
