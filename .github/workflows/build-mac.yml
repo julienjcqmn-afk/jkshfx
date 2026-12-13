@@ -28,7 +28,7 @@ jobs:
       - name: Tests (sound engines, then every whole plug-in)
         run: |
           ./build/Release/dsp_tests
-          "$(find build -path "*MacOS*" -prune -o -name fx_plugin_test -type f -print | head -1)"
+          "$(find build -path "*MacOS*" -prune -o -path "*_artefacts/*" -name fx_plugin_test -type f -print | head -1)"  # the universal one, not a per-arch intermediate
 
       - name: Sign (ad-hoc), validate the AUs like Logic does, package
         run: |
