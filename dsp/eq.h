@@ -27,20 +27,21 @@ struct BandParams {
 struct BandFilter {
   int nsec = 0;
   bool first = false;  // an extra 6 dB/oct section
-  OnePole op;
+  FirstOrder op;
   Svf sec[8];
   double out_gain = 1;
 
   void design(int type, double freq, double gain, double q, int slope, double sr) {
     first = false; nsec = 0; out_gain = 1;
     switch (type) {
-      case Bell: sec[0].set(Svf::Bell, freq, q, gain, sr); nsec = 1; break;
-      case LowShelf: sec[0].set(Svf::LowShelf, freq, q, gain, sr); nsec = 1; break;
-      case HighShelf: sec[0].set(Svf::HighShelf, freq, q, gain, sr); nsec = 1; break;
-      case Notch: sec[0].set(Svf::Notch, freq, q, 0, sr); nsec = 1; break;
-      case BandPass: sec[0].set(Svf::BandPass, freq, q, 0, sr); nsec = 1; break;
+      // every section follows the analog curve up to the top of the range (set_matched: no cramping)
+      case Bell: set_matched(sec[0], Svf::Bell, freq, q, gain, sr); nsec = 1; break;
+      case LowShelf: set_matched(sec[0], Svf::LowShelf, freq, q, gain, sr); nsec = 1; break;
+      case HighShelf: set_matched(sec[0], Svf::HighShelf, freq, q, gain, sr); nsec = 1; break;
+      case Notch: set_matched(sec[0], Svf::Notch, freq, q, 0, sr); nsec = 1; break;
+      case BandPass: set_matched(sec[0], Svf::BandPass, freq, q, 0, sr); nsec = 1; break;
       case Tilt:  // +gain/2 above, -gain/2 below the frequency
-        sec[0].set(Svf::HighShelf, freq, q, gain, sr); nsec = 1; out_gain = db_to_gain(-gain / 2); break;
+        set_matched(sec[0], Svf::HighShelf, freq, q, gain, sr); nsec = 1; out_gain = db_to_gain(-gain / 2); break;
       case LowCut: case HighCut: {
         const int order = kSlopes[std::clamp(slope, 0, kNumSlopes - 1)] / 6;
         const bool hp = type == LowCut;
@@ -51,7 +52,7 @@ struct BandFilter {
           const double theta = kPi * (2.0 * (i + 1) - 1) / (2.0 * order);
           double qi = order == 1 ? 0.7071 : 1.0 / (2.0 * std::cos(theta));
           if (i == nsec - 1) qi *= q / 0.7071;
-          sec[i].set(hp ? Svf::HighPass : Svf::LowPass, freq, qi, 0, sr);
+          set_matched(sec[i], hp ? Svf::HighPass : Svf::LowPass, freq, qi, 0, sr);
         }
         break;
       }

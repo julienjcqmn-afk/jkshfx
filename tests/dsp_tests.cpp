@@ -152,6 +152,52 @@ static void test_eq() {
 }
 
 // ---------- compressor ----------
+// how close the bands stay to the ideal analog curve up to 20 kHz (at 44.1 kHz, where it's hardest)
+static void test_eq_analog() {
+  const double sr = 44100;
+  struct Case { Svf::Type t; const char* name; };
+  const Case cases[] = {{Svf::Bell, "bell"}, {Svf::LowShelf, "low shelf"}, {Svf::HighShelf, "high shelf"},
+                        {Svf::LowPass, "high cut section"}, {Svf::HighPass, "low cut section"}};
+  for (const auto& c : cases) {
+    double worst = 0, old_worst = 0;
+    for (double f0 : {1000.0, 5000.0, 10000.0, 15000.0, 19000.0})
+      for (double g : {-12.0, 12.0})
+        for (double q : {0.5, 0.71, 1.0, 2.0}) {
+          const Analog2 an = Analog2::make(c.t, f0, q, g);
+          Svf now, old;
+          set_matched(now, c.t, f0, q, g, sr);
+          old.set(c.t, f0, q, g, sr);
+          for (double f = 20; f <= 20000; f *= 1.02) {
+            const double ideal = 10 * std::log10(an.mag2(f));
+            if (ideal < -30) continue;  // deep in a cut's stop band
+            worst = std::max(worst, std::abs(gain_to_db(std::abs(now.response(f, sr))) - ideal));
+            old_worst = std::max(old_worst, std::abs(gain_to_db(std::abs(old.response(f, sr))) - ideal));
+          }
+        }
+    char what[160];
+    std::snprintf(what, sizeof what, "%s follows the analog curve to 20 kHz within 2.7 dB, Q up to 2 (plain bilinear: %.1f dB off)",
+                  c.name, old_worst);
+    check(worst < 2.7, what, worst);
+  }
+  // and what the engine plays matches: a 15 kHz bell, measured with a sine
+  eq::Engine e;
+  e.prepare(sr);
+  eq::BandParams b; b.on = true; b.type = eq::Bell; b.freq = 15000; b.gain = 9; b.q = 1;
+  e.set_band(0, b);
+  const int n = int(sr);
+  std::vector<float> l(static_cast<size_t>(n)), r(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) l[size_t(i)] = r[size_t(i)] = float(0.1 * std::sin(2 * kPi * 15000 * i / sr));
+  float* ch[2] = {l.data(), r.data()};
+  e.process(ch, 2, n);
+  double acc_c = 0, acc_s = 0;
+  for (int i = n / 2; i < n; ++i) {
+    acc_c += l[size_t(i)] * std::cos(2 * kPi * 15000 * i / sr);
+    acc_s += l[size_t(i)] * std::sin(2 * kPi * 15000 * i / sr);
+  }
+  const double got = gain_to_db(2 * std::hypot(acc_c, acc_s) / (n / 2) / 0.1);
+  check(near(got, 9, 0.3), "bell +9 dB at 15 kHz (44.1 kHz) really gives +9 dB", got);
+}
+
 static void test_comp() {
   std::printf("comp\n");
   for (int style = 0; style < comp::kStyles; ++style) {
@@ -493,7 +539,7 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
     if (only.empty() || only == t.first) t.second();
