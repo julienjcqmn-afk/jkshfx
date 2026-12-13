@@ -766,6 +766,19 @@ static void test_filter() {
     e.process(zc, 2, 96000);
     check(near(e.cutoff_now(0), 1000, 30), "envelope: back to the cutoff in silence", e.cutoff_now(0));
   }
+  {  // random LFO with a stereo offset: both channels glide, no jumps (and each changes once per cycle)
+    filt::Params q = p; q.shape = filt::Random; q.lfo_hz = 4; q.lfo_depth_oct = 2; q.lfo_phase_deg = 90;
+    filt::Engine e; e.prepare(SR); e.set(q);
+    std::vector<float> a(16, 0.0f), b(16, 0.0f);
+    double prev[2] = {e.cutoff_now(0), e.cutoff_now(1)}, worst = 0;
+    for (int k = 0; k < int(SR) / 16; ++k) {
+      float* ch[2] = {a.data(), b.data()};
+      e.process(ch, 2, 16);
+      if (k > 0) for (int c = 0; c < 2; ++c) worst = std::max(worst, std::abs(std::log2(e.cutoff_now(c) / prev[c])));
+      for (int c = 0; c < 2; ++c) prev[c] = e.cutoff_now(c);
+    }
+    check(worst < 0.1, "random LFO with stereo offset: smooth on both channels (largest step in octaves)", worst);
+  }
   {  // mix 0: untouched
     filt::Params q = p; q.mix = 0;
     filt::Engine e; e.prepare(SR); e.set(q);

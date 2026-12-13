@@ -38,13 +38,14 @@ class Engine {
   void prepare(double sr) {
     sr_ = sr;
     mix_.setup(20, sr); out_.setup(20, sr); drive_.setup(20, sr);
-    base_.setup(30, sr / kStep);
+    base_.setup(30, sr / kStep);  // stepped once per retune (every kStep samples)
     reset();
   }
   void reset() {
     for (auto& ch : f_) for (auto& s : ch) s.reset();
     phase_ = 0; env_ = 0; cnt_ = 0;
     rnd_[0] = rnd_[1] = rnd_to_[0] = rnd_to_[1] = 0;
+    prev_ph_[0] = prev_ph_[1] = 0;
     first_ = true;
   }
   void set(const Params& p) {
@@ -63,7 +64,7 @@ class Engine {
 
   void process(float* const* ch, int nch, int n) {
     nch = std::min(nch, 2);
-    if (first_) { mix_.reset(mix_.target); out_.reset(out_.target); drive_.reset(drive_.target); base_.reset(base_.target); first_ = false; retune(nch); }
+    if (first_) { mix_.reset(mix_.target); out_.reset(out_.target); drive_.reset(drive_.target); base_.reset(base_.target); first_ = false; }
     const double inc = std::max(0.0, p_.lfo_hz) / sr_;
     for (int i = 0; i < n; ++i) {
       if (cnt_ == 0) retune(nch);
@@ -73,7 +74,7 @@ class Engine {
       for (int c = 0; c < nch; ++c) lv = std::max(lv, double(std::abs(ch[c][i])));
       env_ = lv + (env_ - lv) * (lv > env_ ? env_att_ : env_rel_);
       phase_ += inc;
-      if (phase_ >= 1) { phase_ -= 1; new_random(); }
+      if (phase_ >= 1) phase_ -= 1;
       const double dr = drive_.next(), mx = mix_.next(), og = out_.next();
       for (int c = 0; c < nch; ++c) {
         const float x = ch[c][i];
@@ -87,15 +88,15 @@ class Engine {
   }
 
  private:
-  void new_random() {
-    for (int c = 0; c < 2; ++c) { rnd_[c] = rnd_to_[c]; rnd_to_[c] = rng_.next(); }
-  }
   void retune(int nch) {
-    const double b = base_.skip(kStep);
+    const double b = base_.next();
     const double env_amt = std::clamp((gain_to_db(env_) + 60) / 60, 0.0, 1.0);  // -60..0 dBFS -> 0..1
     for (int c = 0; c < nch; ++c) {
       double ph = phase_ + (c == 1 ? p_.lfo_phase_deg / 360.0 : 0);
       ph -= std::floor(ph);
+      // each channel takes its next random value when its own cycle starts again (also after a tempo-sync jump)
+      if (ph < prev_ph_[c]) { rnd_[c] = rnd_to_[c]; rnd_to_[c] = rng_.next(); }
+      prev_ph_[c] = ph;
       // random: glide from the last value to the next over the first quarter of each cycle (no clicks)
       double rnd = rnd_to_[c];
       if (p_.shape == Random) { const double t = std::min(1.0, ph * 4); rnd = rnd_[c] + (rnd_to_[c] - rnd_[c]) * t; }
@@ -118,7 +119,7 @@ class Engine {
   Svf f_[2][2];
   Smoothed mix_, out_, drive_, base_;
   Rng rng_{7};
-  double phase_ = 0, env_ = 0, env_att_ = 0, env_rel_ = 0, rnd_[2] = {0, 0}, rnd_to_[2] = {0, 0}, now_[2] = {1000, 1000};
+  double phase_ = 0, env_ = 0, env_att_ = 0, env_rel_ = 0, rnd_[2] = {0, 0}, rnd_to_[2] = {0, 0}, prev_ph_[2] = {0, 0}, now_[2] = {1000, 1000};
   int cnt_ = 0;
   bool first_ = true;
 };

@@ -19,7 +19,8 @@ class Processor : public FxProcessor {
 
  private:
   jfx::filt::Engine engine_;
-  double rate_ = 48000, bpm_ = 120;
+  double rate_ = 48000;
+  std::atomic<double> bpm_{120};  // from the host (audio thread), read by the display too
 };
 
 }  // namespace jksh::flt

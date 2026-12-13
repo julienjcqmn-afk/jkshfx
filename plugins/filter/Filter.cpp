@@ -49,7 +49,7 @@ filt::Params Processor::params() const {
   p.drive_db = value("drive");
   p.peak_db = value("peak");
   p.shape = index("lfo_shape");
-  p.lfo_hz = on("lfo_sync") ? bpm_ / 60.0 / beats_per_cycle(index("lfo_note")) : value("lfo_rate");
+  p.lfo_hz = on("lfo_sync") ? bpm_.load(std::memory_order_relaxed) / 60.0 / beats_per_cycle(index("lfo_note")) : value("lfo_rate");
   p.lfo_depth_oct = value("lfo_depth");
   p.lfo_phase_deg = value("lfo_phase");
   p.env_depth_oct = value("env_amount");
@@ -78,7 +78,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
   double ppq = 0;
   if (auto* ph = getPlayHead())
     if (auto pos = ph->getPosition()) {
-      if (auto b = pos->getBpm()) bpm_ = std::clamp(*b, 20.0, 999.0);
+      if (auto b = pos->getBpm()) bpm_.store(std::clamp(*b, 20.0, 999.0), std::memory_order_relaxed);
       if (auto q = pos->getPpqPosition()) { ppq = *q; playing = pos->getIsPlaying(); }
     }
   engine_.set(params());
@@ -155,10 +155,9 @@ class Display : public juce::Component {
     const int W = std::max(2, getWidth());
     for (int i = 0; i <= W; i += 2) {
       const double f = 20.0 * std::pow(1000.0, double(i) / W);
-      double m = std::abs(a.response(f, sr));
-      if (pr.steep) m *= std::abs(b.response(f, sr));
-      const double db = std::clamp(gain_to_db(m) + 0.0, -60.0, 24.0);
-      const double mixed = gain_to_db(std::abs(1 - pr.mix + pr.mix * db_to_gain(db))) + pr.output_db;
+      std::complex<double> H = a.response(f, sr);  // complex: dry and filtered add with their phases, like the audio
+      if (pr.steep) H *= b.response(f, sr);
+      const double mixed = std::clamp(gain_to_db(std::abs((1.0 - pr.mix) + pr.mix * H)), -60.0, 24.0) + pr.output_db;
       const float y = juce::jlimit(-2.0f, float(getHeight()) + 2, y_of(mixed));
       if (i == 0) pth.startNewSubPath(float(i), y); else pth.lineTo(float(i), y);
     }
@@ -216,7 +215,10 @@ class Editor : public FxEditor {
   void tick() override {
     const bool sync = p_.on("lfo_sync"), peak = p_.index("type") == filt::Peak;
     if (rate_.isEnabled() == sync) { rate_.setEnabled(!sync); rate_.setAlpha(sync ? 0.4f : 1.0f); note_.setEnabled(sync); note_.setAlpha(sync ? 1.0f : 0.4f); }
-    if (peak_.isEnabled() != peak) { peak_.setEnabled(peak); peak_.setAlpha(peak ? 1.0f : 0.4f); }
+    if (peak_.isEnabled() != peak) {
+      peak_.setEnabled(peak); peak_.setAlpha(peak ? 1.0f : 0.4f);
+      slope_.setEnabled(!peak); slope_.setAlpha(peak ? 0.4f : 1.0f);  // a peak is one bell: the slope doesn't apply
+    }
     display_.repaint();
   }
 
