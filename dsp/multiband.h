@@ -86,15 +86,16 @@ class Engine {
     for (int b = 0; b < kMaxBands; ++b) for (int c = 0; c < 2; ++c) { gr_[b][c] = 0; env_[b][c] = 0; hold_[b][c] = 0; }
     first_ = true;
   }
-  void set(const Params& p) {
+  void set(const Params& p_in) {
+    Params p = p_in;  // clamp first, then compare with what is running (so a pushed-back crossover isn't redone every block)
+    p.bands = std::clamp(p.bands, 1, kMaxBands);
+    for (int s = 0; s < kMaxBands - 1; ++s) {  // keep them ascending and apart (a third of an octave at least)
+      const double lo = s == 0 ? 20.0 : p.xover[s - 1] * 1.26;
+      p.xover[s] = std::clamp(p.xover[s], lo, sr_ * 0.45);
+    }
     const bool split_changed = !configured_ || p.bands != p_.bands ||
                                !std::equal(p.xover, p.xover + kMaxBands - 1, p_.xover);
     p_ = p;
-    p_.bands = std::clamp(p.bands, 1, kMaxBands);
-    for (int s = 0; s < kMaxBands - 1; ++s) {  // keep them ascending and apart (a third of an octave at least)
-      const double lo = s == 0 ? 20.0 : p_.xover[s - 1] * 1.26;
-      p_.xover[s] = std::clamp(p_.xover[s], lo, sr_ * 0.45);
-    }
     if (split_changed) { xo_.set(p_.bands, p_.xover, sr_); xo_sc_.set(p_.bands, p_.xover, sr_); configured_ = true; }
     for (int b = 0; b < kMaxBands; ++b) {
       const auto& bp = p_.band[b];

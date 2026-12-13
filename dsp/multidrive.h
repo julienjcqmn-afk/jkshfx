@@ -45,14 +45,16 @@ class Engine {
     for (auto& s : shaper_) s.reset();
     first_ = true;
   }
-  void set(const Params& p) {
-    const bool split_changed = !configured_ || p.bands != p_.bands || !std::equal(p.xover, p.xover + kMaxBands - 1, p_.xover);
-    p_ = p;
-    p_.bands = std::clamp(p.bands, 1, kMaxBands);
+  void set(const Params& p_in) {
+    Params p = p_in;  // clamp first, then compare with what is running (so a pushed-back crossover isn't redone every block)
+    p.bands = std::clamp(p.bands, 1, kMaxBands);
     for (int s = 0; s < kMaxBands - 1; ++s) {
-      const double lo = s == 0 ? 20.0 : p_.xover[s - 1] * 1.26;
-      p_.xover[s] = std::clamp(p_.xover[s], lo, std::min(20000.0, rate_ * 0.45));
+      const double lo = s == 0 ? 20.0 : p.xover[s - 1] * 1.26;
+      p.xover[s] = std::clamp(p.xover[s], lo, std::min(20000.0, rate_ * 0.45));
     }
+    const bool split_changed = !configured_ || p.bands != p_.bands ||
+                               !std::equal(p.xover, p.xover + kMaxBands - 1, p_.xover);
+    p_ = p;
     if (split_changed) { xo_.set(p_.bands, p_.xover, rate_); configured_ = true; }
     bool any_solo = false;
     for (int b = 0; b < p_.bands; ++b) any_solo |= p_.band[b].solo;
