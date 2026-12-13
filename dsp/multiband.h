@@ -76,6 +76,8 @@ class Engine {
     sr_ = sr;
     mix_.setup(20, sr); out_.setup(20, sr);
     for (auto& m : makeup_) m.setup(20, sr);
+    for (auto& a : active_) a.setup(15, sr);
+    for (auto& h : heard_) h.setup(15, sr);
     configured_ = false;
     reset();
   }
@@ -99,7 +101,11 @@ class Engine {
       att_[b] = smooth_coef(std::max(0.05, bp.attack_ms), sr_);
       rel_[b] = smooth_coef(std::max(1.0, bp.release_ms), sr_);
       makeup_[b].set(db_to_gain(bp.gain_db));
+      active_[b].set(bp.bypass ? 0.0 : 1.0);
     }
+    bool any_solo = false;
+    for (int b = 0; b < p_.bands; ++b) any_solo |= p_.band[b].solo;
+    for (int b = 0; b < kMaxBands; ++b) heard_[b].set(!any_solo || p_.band[b].solo ? 1.0 : 0.0);
     rms_coef_ = smooth_coef(10, sr_);
     hold_len_ = int(0.02 * sr_);
     peak_rel_ = smooth_coef(20, sr_);
@@ -113,12 +119,12 @@ class Engine {
     if (first_) {
       mix_.reset(mix_.target); out_.reset(out_.target);
       for (auto& m : makeup_) m.reset(m.target);
+      for (auto& a : active_) a.reset(a.target);
+      for (auto& h : heard_) h.reset(h.target);
       first_ = false;
     }
     const int nb = p_.bands;
     const bool use_sc = p_.sidechain && sc && nsc > 0;
-    bool any_solo = false;
-    for (int b = 0; b < nb; ++b) any_solo |= p_.band[b].solo;
     double deepest[kMaxBands] = {0, 0, 0, 0};
     nch = std::min(nch, 2);
     for (int i = 0; i < n; ++i) {
@@ -132,7 +138,9 @@ class Engine {
       float y[2] = {0, 0};
       for (int b = 0; b < nb; ++b) {
         const auto& bp = p_.band[b];
-        const double mk = makeup_[b].next();
+        // bypass and solo fade (15 ms) instead of clicking
+        const double act = active_[b].next(), hear = heard_[b].next();
+        const double mk = 1 + (makeup_[b].next() - 1) * act;
         double lvl[2] = {-200, -200};
         for (int c = 0; c < nch; ++c) {
           const double x = det[c][b];
@@ -154,17 +162,19 @@ class Engine {
         }
         for (int c = 0; c < nch; ++c) {
           double g = 0;
-          if (!bp.bypass) {
+          if (act > 0) {
             const double target = comp::static_gain(lvl[c], bp.threshold, std::max(1.0, bp.ratio), p_.knee_db);
             double& s = gr_[b][c];
             s = target + (s - target) * (target < s ? att_[b] : rel_[b]);
             if (s > -1e-9) s = 0;
-            g = s;
-            deepest[b] = std::min(deepest[b], g);
+            g = s * act;
+            if (!bp.bypass) deepest[b] = std::min(deepest[b], s);
+          } else {
+            gr_[b][c] = 0;
           }
-          const double wet = band[c][b] * db_to_gain(g) * (bp.bypass ? 1.0 : mk);
           const double dry = band[c][b];
-          if (!any_solo || bp.solo) y[c] += float(dry + mix * (wet - dry));
+          const double wet = dry * db_to_gain(g) * mk;
+          y[c] += float((dry + mix * (wet - dry)) * hear);
         }
       }
       for (int c = 0; c < nch; ++c) ch[c][i] = float(y[c] * og);
@@ -179,7 +189,7 @@ class Engine {
   double gr_[kMaxBands][2] = {}, env_[kMaxBands][2] = {}, att_[kMaxBands] = {}, rel_[kMaxBands] = {};
   double rms_coef_ = 0, peak_rel_ = 0, last_gr_[kMaxBands] = {};
   int hold_[kMaxBands][2] = {}, hold_len_ = 960;
-  Smoothed makeup_[kMaxBands], mix_, out_;
+  Smoothed makeup_[kMaxBands], active_[kMaxBands], heard_[kMaxBands], mix_, out_;
   bool first_ = true, configured_ = false;
 };
 
