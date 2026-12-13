@@ -30,6 +30,14 @@ static Layout layout() {
     add_float(l, band_id(b, "q"), n + "Q", {0.025, 40, 1}, 1, "", 2);
     add_choice(l, band_id(b, "slope"), n + "slope", slope_names(), 1);
     add_choice(l, band_id(b, "place"), n + "channels", kPlaceNames, eq::Stereo);
+    // dynamics (added in 0.2; new IDs only)
+    add_bool(l, band_id(b, "dyn"), n + "dynamic", false);
+    add_bool(l, band_id(b, "spec"), n + "spectral", false);
+    add_choice(l, band_id(b, "src"), n + "listens to", {"Track", "Sidechain"}, 0);
+    add_float(l, band_id(b, "range"), n + "range", {-30, 30, 0}, -6, "dB", 1);
+    add_float(l, band_id(b, "thr"), n + "threshold", {-80, 0, -30}, -30, "dB", 1);
+    add_float(l, band_id(b, "att"), n + "attack", {0.1, 200, 10}, 10, "ms", 1);
+    add_float(l, band_id(b, "rel"), n + "release", {5, 2000, 150}, 120, "ms", 0);
   }
   add_float(l, "output", "Output", {-24, 24, 0}, 0, "dB");
   add_choice(l, "analyzer", "Analyzer", {"Off", "After", "Before + after"}, 1);
@@ -37,10 +45,10 @@ static Layout layout() {
   return l;
 }
 
-Processor::Processor() : FxProcessor({"JKSH EQ"}, layout()) {
-  const char* names[] = {"on", "type", "freq", "gain", "q", "slope", "place"};
+Processor::Processor() : FxProcessor({"JKSH EQ", false, true}, layout()) {
+  const char* names[] = {"on", "type", "freq", "gain", "q", "slope", "place", "dyn", "spec", "src", "range", "thr", "att", "rel"};
   for (int b = 0; b < eq::kBands; ++b)
-    for (int k = 0; k < 7; ++k) raw_[size_t(b)][size_t(k)] = apvts.getRawParameterValue(band_id(b, names[k]));
+    for (size_t k = 0; k < kRaw; ++k) raw_[size_t(b)][k] = apvts.getRawParameterValue(band_id(b, names[k]));
 }
 
 // read straight from the parameters (no lookups by name: this runs on the audio thread every block)
@@ -54,6 +62,13 @@ eq::BandParams Processor::band(int i) const {
   b.q = r[4]->load();
   b.slope = int(std::lround(r[5]->load()));
   b.place = int(std::lround(r[6]->load()));
+  b.dyn = r[7]->load() > 0.5f;
+  b.spec = r[8]->load() > 0.5f;
+  b.sidechain = r[9]->load() > 0.5f;
+  b.range = r[10]->load();
+  b.thr = r[11]->load();
+  b.att = r[12]->load();
+  b.rel = r[13]->load();
   return b;
 }
 
@@ -62,20 +77,32 @@ void Processor::prepareToPlay(double sr, int) {
   engine_.prepare(sr);
   for (int b = 0; b < eq::kBands; ++b) engine_.set_band(b, band(b));
   engine_.set_output_db(value("output"));
+  engine_.settle();
+  setLatencySamples(engine_.latency());
 }
 
 void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
   juce::ScopedNoDenormals nd;
-  const int nch = std::min(2, main_out()), n = buffer.getNumSamples();
+  auto main = getBusBuffer(buffer, true, 0);
+  const int nch = std::min(2, main.getNumChannels()), n = buffer.getNumSamples();
   if (n == 0 || nch <= 0) return;
-  meter_in(buffer, nch);
-  float* ch[2] = {buffer.getWritePointer(0), nch > 1 ? buffer.getWritePointer(1) : nullptr};
+  meter_in(main, nch);
+  float* ch[2] = {main.getWritePointer(0), nch > 1 ? main.getWritePointer(1) : nullptr};
   if (index("analyzer") == 2) pre.push(ch[0], ch[1], n);
   for (int b = 0; b < eq::kBands; ++b) engine_.set_band(b, band(b));
   engine_.set_output_db(value("output"));
-  engine_.process(ch, nch, n);
+  const float* side[2] = {nullptr, nullptr};
+  int sch = 0;
+  if (getBusCount(true) > 1 && getBus(true, 1)->isEnabled()) {
+    auto sc = getBusBuffer(buffer, true, 1);
+    sch = std::min(2, sc.getNumChannels());
+    for (int c = 0; c < sch; ++c) side[c] = sc.getReadPointer(c);
+  }
+  engine_.process(ch, nch, n, sch ? side : nullptr, sch);
+  if (engine_.latency() != getLatencySamples()) setLatencySamples(engine_.latency());
+  for (int b = 0; b < eq::kBands; ++b) moved[size_t(b)].store(float(engine_.moved_db(b)), std::memory_order_relaxed);
   if (index("analyzer") >= 1) post.push(ch[0], ch[1], n);
-  meter_out(buffer, nch);
+  meter_out(main, nch);
 }
 
 // ---------- the curve display ----------
@@ -158,15 +185,30 @@ class Display : public juce::Component {
       if (!bp.on) continue;
       eq::BandFilter bf;  // designed once, evaluated at every point
       bf.design(bp.type, bp.freq, bp.gain, bp.q, bp.slope, sr);
-      juce::Path pth;
+      // a dynamic band: also its curve as it is right now (the area between the two is what the dynamics do)
+      const bool dyn = bp.dyn && eq::can_dyn(bp.type);
+      const double moved = dyn ? double(p_.moved[size_t(b)].load(std::memory_order_relaxed)) : 0.0;
+      eq::BandFilter live;
+      if (dyn) live.design(bp.type, bp.freq, bp.gain + moved, bp.q, bp.slope, sr);
+      juce::Path pth, area;
       for (int i = 0; i < kPoints; ++i) {
         const double f = f_of_point(i);
         const double db = gain_to_db(std::abs(bf.response(f, sr)));
-        if (bp.place == eq::Stereo || bp.place == eq::Mid || bp.place == eq::Left || bp.place == eq::Right) total[size_t(i)] += db;
+        const double now = dyn ? gain_to_db(std::abs(live.response(f, sr))) : db;
+        if (bp.place == eq::Stereo || bp.place == eq::Mid || bp.place == eq::Left || bp.place == eq::Right) total[size_t(i)] += now;
         const float x = plot_.getX() + plot_.getWidth() * float(i) / float(kPoints - 1), y = y_of(db);
         if (i == 0) pth.startNewSubPath(x, y); else pth.lineTo(x, y);
+        if (dyn) { if (i == 0) area.startNewSubPath(x, y_of(now)); else area.lineTo(x, y_of(now)); }
       }
       const auto col = kBandColours[b % 8];
+      if (dyn && std::abs(moved) > 0.05) {
+        for (int i = kPoints - 1; i >= 0; --i)
+          area.lineTo(plot_.getX() + plot_.getWidth() * float(i) / float(kPoints - 1),
+                      y_of(gain_to_db(std::abs(bf.response(f_of_point(i), sr)))));
+        area.closeSubPath();
+        g.setColour(col.withAlpha(0.30f));
+        g.fillPath(area);
+      }
       g.setColour(col.withAlpha(b == selected_ ? 0.9f : 0.28f));
       g.strokePath(pth, juce::PathStrokeType(b == selected_ ? 1.6f : 1.0f));
     }
@@ -187,6 +229,16 @@ class Display : public juce::Component {
       const auto c = node_pos(bp);
       const auto col = kBandColours[b % 8];
       const float rad = b == selected_ ? 9.0f : 7.5f;
+      if (bp.dyn && eq::can_dyn(bp.type)) {  // dynamic: a line to where the range can take it, and a ring
+        const float scale = bp.type == eq::Tilt ? 0.5f : 1.0f;
+        const float ty = y_of((bp.gain + bp.range) * scale);
+        g.setColour(col.withAlpha(0.7f));
+        g.drawLine(c.x, c.y, c.x, ty, 1.5f);
+        g.drawLine(c.x - 5, ty, c.x + 5, ty, 1.5f);
+        g.drawEllipse(c.x - rad - 3.5f, c.y - rad - 3.5f, (rad + 3.5f) * 2, (rad + 3.5f) * 2, 1.5f);
+        g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+        g.drawText(bp.spec && eq::can_spec(bp.type) ? "SPEC" : "DYN", int(c.x) - 30, int(c.y) + 12, 60, 12, juce::Justification::centred);
+      }
       g.setColour(col.withAlpha(b == hover_ || b == selected_ ? 1.0f : 0.85f));
       g.fillEllipse(c.x - rad, c.y - rad, rad * 2, rad * 2);
       g.setColour(bg);
@@ -207,8 +259,10 @@ class Display : public juce::Component {
       if (has_gain(bp.type)) s << "   " << (bp.gain > 0 ? "+" : "") << juce::String(bp.gain, 1) << " dB";
       if (bp.type != eq::LowCut && bp.type != eq::HighCut) s << "   Q " << juce::String(bp.q, 2);
       else s << "   " << eq::kSlopes[bp.slope] << " dB/oct";
+      if (bp.dyn && eq::can_dyn(bp.type))
+        s << "   range " << (bp.range > 0 ? "+" : "") << juce::String(bp.range, 1) << " dB";
       const auto c = node_pos(bp);
-      auto box = juce::Rectangle<float>(c.x - 90, c.y - 40, 180, 22);
+      auto box = juce::Rectangle<float>(c.x - 130, c.y - 40, 260, 22);
       box = box.constrainedWithin(plot_);
       g.setColour(bg.withAlpha(0.9f));
       g.fillRoundedRectangle(box, 4);
@@ -239,6 +293,12 @@ class Display : public juce::Component {
     select(h);
     drag_ = h;
     start_ = p_.band(h);
+    drag_range_ = e.mods.isAltDown() && can_dyn_ui(start_.type);
+    if (drag_range_) {  // Alt-drag: the dynamic range (turns the band dynamic)
+      set_gesture(h, "dyn", 1);
+      if (auto* prm = param(h, "range")) prm->beginChangeGesture();
+      return;
+    }
     for (const char* w : {"freq", "gain"}) if (auto* prm = param(h, w)) prm->beginChangeGesture();
   }
   void mouseDrag(const juce::MouseEvent& e) override {
@@ -247,6 +307,12 @@ class Display : public juce::Component {
     const auto start_pos = node_pos(start_);
     const float x = start_pos.x + float(e.getDistanceFromDragStartX()) * fine;
     const float y = start_pos.y + float(e.getDistanceFromDragStartY()) * fine;
+    if (drag_range_) {
+      const double scale = start_.type == eq::Tilt ? 2.0 : 1.0;
+      set(drag_, "range", float(std::clamp(db_of_y(start_pos.y + float(e.getDistanceFromDragStartY()) * fine) * scale - start_.gain + start_.range, -30.0, 30.0)));
+      repaint();
+      return;
+    }
     set(drag_, "freq", float(std::clamp(f_of_x(x), 10.0, 22000.0)));
     // the tilt's point sits at half its gain (the curve's height at that frequency)
     const double scale = start_.type == eq::Tilt ? 2.0 : 1.0;
@@ -254,9 +320,11 @@ class Display : public juce::Component {
     repaint();
   }
   void mouseUp(const juce::MouseEvent&) override {
-    if (drag_ >= 0)
+    if (drag_ >= 0 && drag_range_) { if (auto* prm = param(drag_, "range")) prm->endChangeGesture(); }
+    else if (drag_ >= 0)
       for (const char* w : {"freq", "gain"}) if (auto* prm = param(drag_, w)) prm->endChangeGesture();
     drag_ = -1;
+    drag_range_ = false;
   }
   void mouseDoubleClick(const juce::MouseEvent& e) override {
     const int h = hit(e.position);
@@ -293,6 +361,7 @@ class Display : public juce::Component {
 
  private:
   static constexpr int kOrder = 12, kFft = 1 << kOrder, kPoints = 400;
+  static bool can_dyn_ui(int type) { return eq::can_dyn(type); }
   static bool has_gain(int type) { return type == eq::Bell || type == eq::LowShelf || type == eq::HighShelf || type == eq::Tilt; }
   double range_db() const { const double r[] = {6, 12, 24, 30}; return r[std::clamp(p_.index("range"), 0, 3)]; }
   float x_of(double f) const { return plot_.getX() + plot_.getWidth() * float(std::log(f / 20) / std::log(1000.0)); }
@@ -334,12 +403,26 @@ class Display : public juce::Component {
     m.addSubMenu("Channels", places);
     m.addItem(2, "Reset gain", has_gain(bp.type));
     m.addSeparator();
+    m.addItem(3, "Dynamic", eq::can_dyn(bp.type), bp.dyn);
+    m.addItem(4, "Spectral (per frequency slice)", eq::can_spec(bp.type), bp.spec);
+    m.addItem(5, "Listen to the sidechain", eq::can_dyn(bp.type), bp.sidechain);
+    m.addSeparator();
     m.addItem(1, "Remove band");
     m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(),
                     [safe = juce::Component::SafePointer<Display>(this), b](int r) {
                       if (!safe || r == 0) return;
                       if (r == 1) { safe->set_gesture(b, "on", 0); safe->select(-1); }
                       else if (r == 2) safe->set_gesture(b, "gain", 0);
+                      else if (r == 3) safe->set_gesture(b, "dyn", safe->p_.band(b).dyn ? 0.0f : 1.0f);
+                      else if (r == 4) {
+                        const bool on = !safe->p_.band(b).spec;
+                        safe->set_gesture(b, "spec", on ? 1.0f : 0.0f);
+                        if (on) safe->set_gesture(b, "dyn", 1);
+                      } else if (r == 5) {
+                        const bool on = !safe->p_.band(b).sidechain;
+                        safe->set_gesture(b, "src", on ? 1.0f : 0.0f);
+                        if (on) safe->set_gesture(b, "dyn", 1);
+                      }
                       else if (r >= 200) safe->set_gesture(b, "place", float(r - 200));
                       else if (r >= 100) safe->set_gesture(b, "type", float(r - 100));
                       safe->repaint();
@@ -369,6 +452,7 @@ class Display : public juce::Component {
   std::function<void(int)> on_select_;
   juce::Rectangle<float> plot_;
   int selected_ = -1, hover_ = -1, drag_ = -1;
+  bool drag_range_ = false;
   eq::BandParams start_;
   std::unique_ptr<juce::dsp::FFT> fft_;
   std::vector<float> window_, work_, spec_post_, spec_pre_;
@@ -378,7 +462,8 @@ class Display : public juce::Component {
 class Editor : public FxEditor {
  public:
   explicit Editor(Processor& p)
-      : FxEditor(p, "JKSH EQ", "24-band equalizer  ·  drag the points, scroll for Q", juce::Colour(0xff46c2ff), 1000, 590),
+      : FxEditor(p, "JKSH EQ", "24-band dynamic equalizer  ·  drag the points, scroll for Q, Alt-drag for dynamic range",
+                 juce::Colour(0xff46c2ff), 1000, 700),
         p_(p),
         display_(p, look_, [this](int b) { bind(b); }),
         output_(knob("output", "Output")),
@@ -399,11 +484,22 @@ class Editor : public FxEditor {
  protected:
   void layout_content() override {
     display_.setBounds(16, 66, 968, 360);
-    strip_ = {16, 438, 740, 136};
-    global_ = {768, 438, 216, 136};
+    strip_ = {16, 438, 740, 246};
+    global_ = {768, 438, 216, 246};
     hint_.setBounds(strip_.reduced(10));
     if (band_on_) {
-      auto r = strip_.reduced(10, 0).withTrimmedTop(26).withTrimmedBottom(8);
+      auto all = strip_.reduced(10, 0).withTrimmedTop(26).withTrimmedBottom(8);
+      auto r = all.removeFromTop(102);
+      all.removeFromTop(12);
+      dyn_line_ = {all.getX(), all.getY() - 4, all.getWidth(), 1};
+      auto d = all.withTrimmedTop(6);
+      auto dl = d.removeFromLeft(150);
+      band_dyn_->setBounds(dl.removeFromTop(30));
+      dl.removeFromTop(8);
+      band_spec_->setBounds(dl.removeFromTop(30));
+      auto dr = d.removeFromRight(150);
+      band_src_->setBounds(dr.removeFromTop(48));
+      row(d.reduced(8, 0), {band_range_.get(), band_thr_.get(), band_att_.get(), band_rel_.get()});
       auto left = r.removeFromLeft(150);
       band_on_->setBounds(left.removeFromTop(30));
       left.removeFromTop(6);
@@ -418,12 +514,21 @@ class Editor : public FxEditor {
     auto m = g.removeFromRight(30);
     out_l_.setBounds(m.getX(), m.getY(), 12, m.getHeight());
     out_r_.setBounds(m.getX() + 15, m.getY(), 12, m.getHeight());
-    output_.setBounds(g.removeFromLeft(84));
-    analyzer_.setBounds(g.removeFromTop(g.getHeight() / 2).reduced(4, 0));
-    range_.setBounds(g.reduced(4, 0));
+    output_.setBounds(g.removeFromTop(102).withSizeKeepingCentre(90, 102));
+    g.removeFromTop(8);
+    analyzer_.setBounds(g.removeFromTop(48).reduced(4, 0));
+    g.removeFromTop(6);
+    range_.setBounds(g.removeFromTop(48).reduced(4, 0));
   }
   void paint_content(juce::Graphics& g) override {
     section(g, strip_, band_on_ ? "BAND " + juce::String(display_.selected() + 1) : juce::String("BAND"));
+    if (band_on_) {
+      g.setColour(colours::grid);
+      g.fillRect(dyn_line_.withTrimmedLeft(70));
+      g.setColour(colours::dim);
+      g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+      g.drawText("DYNAMICS", dyn_line_.getX(), dyn_line_.getY() - 6, 66, 12, juce::Justification::left);
+    }
     section(g, global_, "OUTPUT");
   }
   void tick() override {
@@ -431,6 +536,16 @@ class Editor : public FxEditor {
     out_r_.set(float(gain_to_db(p_.out_peak[1].take())));
     p_.in_peak[0].take(); p_.in_peak[1].take();
     display_.update_spectrum();
+    if (band_on_) {  // dynamics controls are dim while the band isn't dynamic (or can't be)
+      const auto bp = p_.band(display_.selected());
+      const bool can = eq::can_dyn(bp.type), live = can && bp.dyn;
+      band_dyn_->setAlpha(can ? 1.0f : 0.4f);
+      band_spec_->setAlpha(live && eq::can_spec(bp.type) ? 1.0f : 0.4f);
+      for (juce::Component* c : {static_cast<juce::Component*>(band_src_.get()), static_cast<juce::Component*>(band_range_.get()),
+                                 static_cast<juce::Component*>(band_thr_.get()), static_cast<juce::Component*>(band_att_.get()),
+                                 static_cast<juce::Component*>(band_rel_.get())})
+        c->setAlpha(live ? 1.0f : 0.4f);
+    }
   }
 
  private:
@@ -438,6 +553,7 @@ class Editor : public FxEditor {
   void bind(int b) {
     band_on_.reset(); band_type_.reset(); band_freq_.reset(); band_gain_.reset(); band_q_.reset();
     band_slope_.reset(); band_place_.reset();
+    band_dyn_.reset(); band_spec_.reset(); band_src_.reset(); band_range_.reset(); band_thr_.reset(); band_att_.reset(); band_rel_.reset();
     hint_.setVisible(b < 0);
     if (b >= 0) {
       band_on_ = std::make_unique<Toggle>(p_, band_id(b, "on"), "On");
@@ -447,6 +563,18 @@ class Editor : public FxEditor {
       band_q_ = std::make_unique<Knob>(p_, band_id(b, "q"), "Q");
       band_slope_ = std::make_unique<Choice>(p_, band_id(b, "slope"), "Slope (cuts)");
       band_place_ = std::make_unique<Choice>(p_, band_id(b, "place"), "Channels");
+      band_dyn_ = std::make_unique<Toggle>(p_, band_id(b, "dyn"), "Dynamic");
+      band_spec_ = std::make_unique<Toggle>(p_, band_id(b, "spec"), "Spectral");
+      band_src_ = std::make_unique<Choice>(p_, band_id(b, "src"), "Listens to");
+      band_range_ = std::make_unique<Knob>(p_, band_id(b, "range"), "Range");
+      band_thr_ = std::make_unique<Knob>(p_, band_id(b, "thr"), "Threshold");
+      band_att_ = std::make_unique<Knob>(p_, band_id(b, "att"), "Attack");
+      band_rel_ = std::make_unique<Knob>(p_, band_id(b, "rel"), "Release");
+      for (juce::Component* c : {static_cast<juce::Component*>(band_dyn_.get()), static_cast<juce::Component*>(band_spec_.get()),
+                                 static_cast<juce::Component*>(band_src_.get()), static_cast<juce::Component*>(band_range_.get()),
+                                 static_cast<juce::Component*>(band_thr_.get()), static_cast<juce::Component*>(band_att_.get()),
+                                 static_cast<juce::Component*>(band_rel_.get())})
+        add(*c);
       for (juce::Component* c : {static_cast<juce::Component*>(band_on_.get()), static_cast<juce::Component*>(band_type_.get()),
                                  static_cast<juce::Component*>(band_freq_.get()), static_cast<juce::Component*>(band_gain_.get()),
                                  static_cast<juce::Component*>(band_q_.get()), static_cast<juce::Component*>(band_slope_.get()),
@@ -462,10 +590,10 @@ class Editor : public FxEditor {
   Choice &analyzer_, &range_;
   MeterBar &out_l_, &out_r_;
   juce::Label hint_;
-  std::unique_ptr<Toggle> band_on_;
-  std::unique_ptr<Choice> band_type_, band_slope_, band_place_;
-  std::unique_ptr<Knob> band_freq_, band_gain_, band_q_;
-  juce::Rectangle<int> strip_, global_;
+  std::unique_ptr<Toggle> band_on_, band_dyn_, band_spec_;
+  std::unique_ptr<Choice> band_type_, band_slope_, band_place_, band_src_;
+  std::unique_ptr<Knob> band_freq_, band_gain_, band_q_, band_range_, band_thr_, band_att_, band_rel_;
+  juce::Rectangle<int> strip_, global_, dyn_line_;
 };
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor(*this); }

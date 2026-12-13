@@ -112,6 +112,12 @@ class Engine {
     }
     stage_.reset();
   }
+  // call after prepare() and the first set_band()s: a spectral band that is already on starts in the spectral path
+  // right away (at playback start the host compensates the latency, so no switch-over fade is wanted)
+  void settle() {
+    if (any_spec()) { stage_.reset(); stage_on_ = true; sel_ = 1; warm_ = 0; }
+    else { stage_on_ = false; sel_ = 0; warm_ = 0; }
+  }
   // latency the host should compensate: one spectral frame while any band is spectral
   int latency() const { return any_spec() ? stage_.latency() : 0; }
   // how far a band is moved by its dynamics right now (dB; for the display)

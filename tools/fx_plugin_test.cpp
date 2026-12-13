@@ -208,13 +208,15 @@ static void test_plugin(const Plugin& pl, const juce::String& shots) {
     auto q = pl.make();
     prepare(*q, 48000, 512);
     if (std::string(pl.name) == "JKSH EQ") {  // a typical vocal curve, so the screenshot shows bands
-      const float bands[][5] = {{3, 80, 0, 0.71f, 3}, {0, 220, -3, 1.2f, 1}, {0, 3200, 2.5f, 0.9f, 1}, {2, 11000, 3, 0.7f, 1}, {5, 6400, 0, 6, 1}};
+      const float bands[][5] = {{0, 3200, 2.5f, 0.9f, 1}, {3, 80, 0, 0.71f, 3}, {0, 220, -3, 1.2f, 1}, {2, 11000, 3, 0.7f, 1}, {5, 6400, 0, 6, 1}};
       for (int b = 0; b < 5; ++b) {
         const juce::String n = "b" + juce::String(b + 1) + "_";
         set_param(*q, (n + "on").toRawUTF8(), 1); set_param(*q, (n + "type").toRawUTF8(), bands[b][0]);
         set_param(*q, (n + "freq").toRawUTF8(), bands[b][1]); set_param(*q, (n + "gain").toRawUTF8(), bands[b][2]);
         set_param(*q, (n + "q").toRawUTF8(), bands[b][3]); set_param(*q, (n + "slope").toRawUTF8(), bands[b][4]);
       }
+      // band 1 dynamic (so the screenshot shows the dynamics row and the moving curve)
+      set_param(*q, "b1_dyn", 1); set_param(*q, "b1_range", -7); set_param(*q, "b1_thr", -45);
     }
     std::unique_ptr<juce::AudioProcessorEditor> ed(q->createEditor());
     // feed some audio so the meters and displays show something
@@ -252,7 +254,22 @@ int main(int argc, char** argv) {
          auto out = run(p, sine(48000, 1000, 0.1f, sr), 512);
          const double g = rms_db(out, 0, 24000, 48000) - jfx::gain_to_db(0.1 / std::sqrt(2.0));
          check(std::abs(g - 6) < 0.2, "bell +6 dB on 1 kHz", g);
+         // dynamic: the same band with range -9 dB, threshold -30 dB, a loud tone -> cut instead
+         set_param(p, "b1_gain", 0); set_param(p, "b1_dyn", 1); set_param(p, "b1_range", -9); set_param(p, "b1_thr", -30);
+         auto dyn = run(p, sine(48000, 1000, 0.316f, sr), 512);
+         const double gd = rms_db(dyn, 0, 24000, 48000) - jfx::gain_to_db(0.316 / std::sqrt(2.0));
+         check(std::abs(gd + 9) < 1, "dynamic band: loud tone cut by the range", gd);
+         // spectral: latency reported to the host = the real delay; back to 0 when it's off
+         set_param(p, "b1_spec", 1); set_param(p, "b1_thr", 0);
+         p.prepareToPlay(sr, 512);
+         const int lat = measured_latency(p);
+         check(p.getLatencySamples() == 1024 && lat == 1024, "spectral band: reported latency = measured (1024)", lat);
+         set_param(p, "b1_spec", 0); set_param(p, "b1_dyn", 0);
+         run(p, sine(4800, 1000, 0.1f, sr), 512);
+         check(p.getLatencySamples() == 0, "spectral off: no latency", p.getLatencySamples());
+         check(p.getBusCount(true) == 2, "offers a sidechain input");
          set_param(p, "b1_on", 0);
+         p.prepareToPlay(sr, 512);
        }},
       {"JKSH Comp", [] { return std::unique_ptr<FxProcessor>(new cmp::Processor()); },
        [sr](FxProcessor& p) {

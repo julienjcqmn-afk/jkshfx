@@ -34,11 +34,13 @@ class Processor : public FxProcessor {
   jfx::eq::BandParams band(int i) const;
   double rate() const { return rate_; }
   Tap pre, post;
+  std::array<std::atomic<float>, jfx::eq::kBands> moved{};  // each band's dynamic move right now (dB), for the display
 
  private:
   jfx::eq::Engine engine_;
   double rate_ = 48000;
-  std::array<std::array<std::atomic<float>*, 7>, jfx::eq::kBands> raw_{};  // on, type, freq, gain, q, slope, place
+  static constexpr size_t kRaw = 14;  // on, type, freq, gain, q, slope, place, dyn, spec, src, range, thr, att, rel
+  std::array<std::array<std::atomic<float>*, kRaw>, jfx::eq::kBands> raw_{};
 };
 
 }  // namespace jksh::eqp
