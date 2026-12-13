@@ -9,10 +9,10 @@
 namespace jfx::eq {
 
 constexpr int kBands = 24;
-enum Type { Bell, LowShelf, HighShelf, LowCut, HighCut, Notch, BandPass, Tilt, kTypes };
+enum Type { Bell, LowShelf, HighShelf, LowCut, HighCut, Notch, BandPass, Tilt, AllPass, kTypes };  // new types: at the end
 enum Place { Stereo, Left, Right, Mid, Side, kPlaces };
-constexpr int kSlopes[] = {6, 12, 18, 24, 36, 48, 72, 96};  // dB per octave, for the cuts
-constexpr int kNumSlopes = 8;
+constexpr int kSlopes[] = {6, 12, 18, 24, 36, 48, 72, 96, 192};  // dB per octave, for the cuts; 192 = "Brickwall"
+constexpr int kNumSlopes = 9;
 
 struct BandParams {
   bool on = false;
@@ -37,20 +37,22 @@ struct BandFilter {
   int nsec = 0;
   bool first = false;  // an extra 6 dB/oct section
   FirstOrder op;
-  Svf sec[8];
+  Svf sec[16];
   double out_gain = 1;
 
-  void design(int type, double freq, double gain, double q, int slope, double sr) {
+  void design(int type, double freq, double gain, double q, int slope, double sr, const FitGrid* grid = nullptr) {
     first = false; nsec = 0; out_gain = 1;
     switch (type) {
       // every section follows the analog curve up to the top of the range (set_matched: no cramping)
-      case Bell: set_matched(sec[0], Svf::Bell, freq, q, gain, sr); nsec = 1; break;
-      case LowShelf: set_matched(sec[0], Svf::LowShelf, freq, q, gain, sr); nsec = 1; break;
-      case HighShelf: set_matched(sec[0], Svf::HighShelf, freq, q, gain, sr); nsec = 1; break;
-      case Notch: set_matched(sec[0], Svf::Notch, freq, q, 0, sr); nsec = 1; break;
-      case BandPass: set_matched(sec[0], Svf::BandPass, freq, q, 0, sr); nsec = 1; break;
+      case Bell: set_matched(sec[0], Svf::Bell, freq, q, gain, sr, grid); nsec = 1; break;
+      case LowShelf: set_matched(sec[0], Svf::LowShelf, freq, q, gain, sr, grid); nsec = 1; break;
+      case HighShelf: set_matched(sec[0], Svf::HighShelf, freq, q, gain, sr, grid); nsec = 1; break;
+      case Notch: set_matched(sec[0], Svf::Notch, freq, q, 0, sr, grid); nsec = 1; break;
+      case BandPass: set_matched(sec[0], Svf::BandPass, freq, q, 0, sr, grid); nsec = 1; break;
+      case AllPass:  // only the phase turns (the bilinear all-pass is exactly flat)
+        sec[0].set(Svf::AllPass, freq, q, 0, sr); nsec = 1; break;
       case Tilt:  // +gain/2 above, -gain/2 below the frequency
-        set_matched(sec[0], Svf::HighShelf, freq, q, gain, sr); nsec = 1; out_gain = db_to_gain(-gain / 2); break;
+        set_matched(sec[0], Svf::HighShelf, freq, q, gain, sr, grid); nsec = 1; out_gain = db_to_gain(-gain / 2); break;
       case LowCut: case HighCut: {
         const int order = kSlopes[std::clamp(slope, 0, kNumSlopes - 1)] / 6;
         const bool hp = type == LowCut;
@@ -61,7 +63,7 @@ struct BandFilter {
           const double theta = kPi * (2.0 * (i + 1) - 1) / (2.0 * order);
           double qi = order == 1 ? 0.7071 : 1.0 / (2.0 * std::cos(theta));
           if (i == nsec - 1) qi *= q / 0.7071;
-          set_matched(sec[i], hp ? Svf::HighPass : Svf::LowPass, freq, qi, 0, sr);
+          set_matched(sec[i], hp ? Svf::HighPass : Svf::LowPass, freq, qi, 0, sr, grid);
         }
         break;
       }
@@ -93,6 +95,7 @@ class Engine {
  public:
   void prepare(double sr) {
     sr_ = sr;
+    grid_.init(sr);
     for (auto& b : bands_) {
       b.lfreq.setup(25, sr / kStep); b.gain.setup(25, sr / kStep); b.lq.setup(25, sr / kStep);
       b.mix.setup(10, sr);
@@ -127,7 +130,12 @@ class Engine {
     return b.want.spec && can_spec(b.want.type) ? stage_.moved_db(i) : b.dyn_db;
   }
   void set_band(int i, const BandParams& p) { bands_[i].want = p; }
-  void set_output_db(double db) { out_.set(db_to_gain(db)); }
+  void set_output_db(double db) { user_out_db_ = db; out_.set(db_to_gain(db + auto_db_)); }
+  // auto gain: the output follows the curve so the overall loudness stays about the same (dynamics excluded)
+  void set_auto_gain(bool on) { auto_on_ = on; }
+  double auto_gain_db() const { return auto_db_; }
+  // listen to one band on its own (-1: off): what the band works on, filtered out of the result
+  void set_listen(int band) { listen_ = band; }
 
   // channels: 1 or 2; processes in place; sc: the sidechain (null when there is none)
   void process(float* const* ch, int nch, int n, const float* const* sc = nullptr, int nsc = 0) {
@@ -168,6 +176,8 @@ class Engine {
       }
     }
     spectral(ch, nch, n, sc, nsc);
+    listen(ch, nch, n);
+    auto_gain(n);
     // output volume last (so it never changes what the dynamics hear)
     for (int c = 0; c < nch; ++c) {
       Smoothed o = out_;
@@ -188,6 +198,56 @@ class Engine {
     double env = 0, dyn_db = 0, designed_dyn = 0;
     bool active() const { return mix.value > 1e-6 || mix.target > 0; }
   };
+
+  // the band's region as a filter, for listening to it
+  void listen(float* const* ch, int nch, int n) {
+    if (listen_ < 0 || listen_ >= kBands || !bands_[size_t(listen_)].want.on) { listening_ = -1; return; }
+    const Band& b = bands_[size_t(listen_)];
+    if (listening_ != listen_) { lf_[0].reset(); lf_[1].reset(); listening_ = listen_; }
+    Svf::Type t = Svf::BandPass;
+    double q = std::clamp(b.cur.q, 0.3, 12.0);
+    switch (b.cur.type) {
+      case LowShelf: case LowCut: t = Svf::LowPass; q = 0.7071; break;  // what it shapes / removes
+      case HighShelf: case HighCut: t = Svf::HighPass; q = 0.7071; break;
+      default: break;
+    }
+    for (auto& f : lf_) f.set(t, b.cur.freq, q, 0, sr_);
+    for (int c = 0; c < nch; ++c)
+      for (int i = 0; i < n; ++i) ch[c][i] = lf_[c == 0 ? 0 : 1].tick(ch[c][i], c);
+  }
+
+  // auto gain: pink-noise loudness of the static curve (48 points, 30 Hz - 16 kHz), re-measured every 1024 samples
+  void auto_gain(int n) {
+    if (!auto_on_) {
+      if (auto_db_ != 0) { auto_db_ = 0; out_.set(db_to_gain(user_out_db_)); }
+      return;
+    }
+    since_auto_ += n;
+    if (since_auto_ < 1024 && auto_ready_) return;
+    since_auto_ = 0;
+    auto_ready_ = true;
+    double sum_lin = 0;
+    constexpr int kP = 48;
+    BandFilter* bf = auto_bf_;
+    int on[kBands], non = 0;
+    for (int i = 0; i < kBands; ++i) {
+      const Band& b = bands_[size_t(i)];
+      if (!b.want.on || b.want.place == Side) continue;
+      bf[non].design(b.want.type, b.want.freq, b.want.gain, b.want.q, b.want.slope, sr_, &grid_);
+      on[non++] = i;
+    }
+    for (int k = 0; k < kP; ++k) {
+      const double f = 30 * std::pow(16000.0 / 30, k / double(kP - 1));
+      double db = 0;
+      for (int j = 0; j < non; ++j) {
+        const int pl = bands_[size_t(on[j])].want.place;
+        db += (pl == Left || pl == Right ? 0.5 : 1.0) * gain_to_db(std::abs(bf[j].response(f, sr_)));
+      }
+      sum_lin += db_to_gain(2 * std::clamp(db, -60.0, 30.0));  // power
+    }
+    auto_db_ = std::clamp(-0.5 * gain_to_db(sum_lin / kP), -24.0, 24.0);
+    out_.set(db_to_gain(user_out_db_ + auto_db_));
+  }
 
   bool any_spec() const {
     for (const auto& b : bands_)
@@ -278,7 +338,7 @@ class Engine {
         b.lfreq.reset(std::log(w.freq)); b.gain.reset(w.gain); b.lq.reset(std::log(w.q));
         b.mix.reset(w.on ? 1 : 0);
         b.cur = w;
-        b.filt.design(w.type, w.freq, w.gain, w.q, w.slope, sr_);
+        b.filt.design(w.type, w.freq, w.gain, w.q, w.slope, sr_, &grid_);
         b.designed_dyn = 0;
         b.ready = true;
         continue;
@@ -288,7 +348,7 @@ class Engine {
         if (!(b.cur == w)) {
           b.lfreq.reset(std::log(w.freq)); b.gain.reset(w.gain); b.lq.reset(std::log(w.q));
           b.cur = w; b.filt.reset();
-          b.filt.design(w.type, w.freq, w.gain, w.q, w.slope, sr_);
+          b.filt.design(w.type, w.freq, w.gain, w.q, w.slope, sr_, &grid_);
           b.dyn_db = b.designed_dyn = 0; b.env = 0;
         }
         continue;
@@ -301,7 +361,7 @@ class Engine {
       if (moving) { b.cur.freq = std::exp(b.lfreq.next()); b.cur.gain = b.gain.next(); b.cur.q = std::exp(b.lq.next()); }
       const double dyn = can_dyn(b.cur.type) ? b.dyn_db : 0;
       if (shape || moving || std::abs(dyn - b.designed_dyn) > 0.01) {
-        b.filt.design(b.cur.type, b.cur.freq, b.cur.gain + dyn, b.cur.q, b.cur.slope, sr_);
+        b.filt.design(b.cur.type, b.cur.freq, b.cur.gain + dyn, b.cur.q, b.cur.slope, sr_, &grid_);
         b.designed_dyn = dyn;
       }
     }
@@ -310,6 +370,12 @@ class Engine {
   bool started_ = false;
   Band bands_[kBands];
   Smoothed out_{1, 1, 0};
+  double user_out_db_ = 0, auto_db_ = 0;
+  bool auto_on_ = false, auto_ready_ = false;
+  int since_auto_ = 0, listen_ = -1, listening_ = -1;
+  Svf lf_[2];
+  FitGrid grid_;
+  BandFilter auto_bf_[kBands];
   spec::Stage stage_;
   bool stage_on_ = false;
   double sel_ = 0;  // 0 = straight output, 1 = through the spectral stage

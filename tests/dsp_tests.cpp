@@ -298,6 +298,54 @@ static void test_eq_dynamic() {
   }
 }
 
+static void test_eq_extras() {
+  {  // all-pass: flat loudness
+    eq::BandParams b; b.on = true; b.type = eq::AllPass; b.freq = 1000; b.q = 1;
+    double worst = 0;
+    for (double f : {50.0, 300.0, 1000.0, 3000.0, 15000.0}) worst = std::max(worst, std::abs(gain_to_db(std::abs(eq::band_response(b, f, SR)))));
+    eq::Engine e; e.prepare(SR); e.set_band(0, b);
+    worst = std::max(worst, std::abs(eq_gain_db(e, 1000)));
+    check(worst < 0.05, "all-pass band leaves the loudness flat", worst);
+  }
+  {  // brickwall: 192 dB/oct, stable
+    eq::BandParams b; b.on = true; b.type = eq::HighCut; b.freq = 1000; b.q = 0.7071; b.slope = 8;
+    const double half_oct = gain_to_db(std::abs(eq::band_response(b, 1414, SR)));
+    const double corner = gain_to_db(std::abs(eq::band_response(b, 1000, SR)));
+    check(half_oct < -80 && near(corner, -3, 0.5), "brickwall high cut: -3 dB at the corner, below -80 dB half an octave up", half_oct);
+    eq::Engine e; e.prepare(SR); e.set_band(0, b);
+    check(near(eq_gain_db(e, 500), 0, 0.2), "brickwall leaves the passband alone", eq_gain_db(e, 500));
+    std::vector<float> l(static_cast<size_t>(SR)), r(static_cast<size_t>(SR));
+    Rng rng(3);
+    for (size_t i = 0; i < l.size(); ++i) l[i] = r[i] = 0.5f * rng.next();
+    float* ch[2] = {l.data(), r.data()};
+    e.process(ch, 2, int(SR));
+    check(finite(l) && peak(l) < 2, "brickwall on noise: stable", peak(l));
+  }
+  {  // auto gain: a +12 dB bell is compensated so the overall level stays about the same
+    eq::BandParams b; b.on = true; b.type = eq::Bell; b.freq = 1000; b.gain = 12; b.q = 1;
+    eq::Engine e; e.prepare(SR); e.set_band(0, b); e.set_auto_gain(true); e.set_output_db(0);
+    const int n = int(SR * 2);
+    // pink-ish noise: white noise through a -3 dB/oct tilt is overkill here; use several sines spread over the range
+    std::vector<float> l(static_cast<size_t>(n)), r(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      double v = 0;
+      for (double f = 40; f < 16000; f *= 1.19) v += std::sin(2 * kPi * f * i / SR + f);
+      l[size_t(i)] = r[size_t(i)] = float(0.02 * v);
+    }
+    const double in_rms = rms(l, size_t(SR), size_t(n));
+    float* ch[2] = {l.data(), r.data()};
+    for (int pos = 0; pos < n; pos += 512) { float* c2[2] = {ch[0] + pos, ch[1] + pos}; e.process(c2, 2, std::min(512, n - pos)); }
+    const double change = gain_to_db(rms(l, size_t(SR), size_t(n)) / in_rms);
+    check(e.auto_gain_db() < -1 && std::abs(change) < 1.5, "auto gain: a +12 dB bell, overall level within 1.5 dB", change);
+  }
+  {  // listen: only the band's region comes through
+    eq::BandParams b; b.on = true; b.type = eq::Bell; b.freq = 1000; b.gain = 0; b.q = 2;
+    eq::Engine e; e.prepare(SR); e.set_band(0, b); e.set_listen(0);
+    const double at = eq_gain_db(e, 1000), away = eq_gain_db(e, 6000);
+    check(near(at, 0, 1) && away < -20, "listen: the band's frequency passes, 6 kHz is filtered out", away);
+  }
+}
+
 static void test_comp() {
   std::printf("comp\n");
   for (int style = 0; style < comp::kStyles; ++style) {
@@ -639,7 +687,7 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
     if (only.empty() || only == t.first) t.second();

@@ -122,6 +122,26 @@ static void test_plugin(const Plugin& pl, const juce::String& shots) {
     check(finite(out) && out.getMagnitude(0, out.getNumSamples()) > 1e-4f, "defaults: finite, audible");
   }
   pl.specific(*p);
+  {  // undo / redo and A / B (every plug-in has them)
+    auto q = pl.make();
+    auto* prm = q->getParameters()[0];
+    auto get = [&] { return prm->getValue(); };
+    prm->setValueNotifyingHost(0.0f);
+    q->history_commit();
+    prm->setValueNotifyingHost(1.0f);
+    q->history_commit();
+    q->undo();
+    const bool undone = get() < 0.01f;
+    q->redo();
+    const bool redone = get() > 0.99f;
+    q->ab_switch(1);  // B starts as a copy
+    prm->setValueNotifyingHost(0.0f);
+    q->ab_switch(0);
+    const bool a_back = get() > 0.99f;
+    q->ab_switch(1);
+    const bool b_back = get() < 0.01f;
+    check(undone && redone && a_back && b_back, "undo, redo, A/B");
+  }
   // every parameter set at random, many times, with audio running
   {
     auto q = pl.make();
@@ -217,6 +237,7 @@ static void test_plugin(const Plugin& pl, const juce::String& shots) {
       }
       // band 1 dynamic (so the screenshot shows the dynamics row and the moving curve)
       set_param(*q, "b1_dyn", 1); set_param(*q, "b1_range", -7); set_param(*q, "b1_thr", -45);
+      set_param(*q, "piano", 1); set_param(*q, "autogain", 1);
     }
     std::unique_ptr<juce::AudioProcessorEditor> ed(q->createEditor());
     // feed some audio so the meters and displays show something

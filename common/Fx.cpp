@@ -51,6 +51,35 @@ FxProcessor::FxProcessor(const Options& o, Layout layout)
       params_[r->getParameterID().toStdString()] = apvts.getRawParameterValue(r->getParameterID());
 }
 
+// ---------- undo / redo, A / B ----------
+void FxProcessor::history_commit() {
+  auto now = apvts.copyState();
+  if (hist_pos_ >= 0 && hist_[size_t(hist_pos_)].isEquivalentTo(now)) return;
+  hist_.resize(size_t(hist_pos_ + 1));  // a new change drops the redo steps
+  hist_.push_back(now);
+  if (hist_.size() > 100) hist_.erase(hist_.begin());
+  hist_pos_ = int(hist_.size()) - 1;
+}
+void FxProcessor::load_state(const juce::ValueTree& t) { apvts.replaceState(t.createCopy()); }
+void FxProcessor::undo() {
+  history_commit();  // a change not yet remembered becomes the step you can redo
+  if (!can_undo()) return;
+  load_state(hist_[size_t(--hist_pos_)]);
+}
+void FxProcessor::redo() {
+  if (!can_redo()) return;
+  load_state(hist_[size_t(++hist_pos_)]);
+}
+void FxProcessor::ab_switch(int slot) {
+  if (slot == ab_) return;
+  slot_[ab_] = apvts.copyState();
+  if (!slot_[slot].isValid()) slot_[slot] = apvts.copyState();
+  load_state(slot_[slot]);
+  ab_ = slot;
+  history_commit();
+}
+void FxProcessor::ab_copy() { slot_[1 - ab_] = apvts.copyState(); }
+
 bool FxProcessor::isBusesLayoutSupported(const BusesLayout& l) const {
   const auto in = l.getMainInputChannelSet(), out = l.getMainOutputChannelSet();
   const bool ok_out = out == juce::AudioChannelSet::mono() || out == juce::AudioChannelSet::stereo();
@@ -270,11 +299,51 @@ FxEditor::FxEditor(FxProcessor& p, const char* title, const char* subtitle, juce
   setResizable(true, true);
   setResizeLimits(w * 3 / 4, h * 3 / 4, w * 2, h * 2);
   if (auto* c = getConstrainer()) c->setFixedAspectRatio(double(w) / h);
+  // header buttons: undo / redo, A / B / copy
+  copy_.setButtonText(juce::String::fromUTF8("Copy to B"));
+  int x = w - 20;
+  for (auto* bt : {&copy_, &b_, &a_, &redo_, &undo_}) {
+    const int bw = bt == &copy_ ? 78 : (bt == &a_ || bt == &b_) ? 30 : 52;
+    x -= bw;
+    bt->setBounds(x, 15, bw, 24);
+    x -= bt == &a_ ? 14 : 4;
+    content_.addAndMakeVisible(*bt);
+  }
+  undo_.setTooltip("Undo (your last change in this window)");
+  undo_.onClick = [this] { proc_.undo(); update_buttons(); };
+  redo_.onClick = [this] { proc_.redo(); update_buttons(); };
+  a_.onClick = [this] { proc_.ab_switch(0); update_buttons(); };
+  b_.onClick = [this] { proc_.ab_switch(1); update_buttons(); };
+  copy_.onClick = [this] { proc_.ab_copy(); update_buttons(); };
+  content_.addMouseListener(this, true);  // a click or scroll anywhere -> an undo step once it settles
+  proc_.history_commit();
+  update_buttons();
   setSize(w, h);
   startTimerHz(30);
 }
+
+void FxEditor::timerCallback() {
+  tick();
+  for (auto& m : meters_) m->repaint();
+  if (commit_in_ > 0 && --commit_in_ == 0 && !juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown()) {
+    proc_.history_commit();
+    update_buttons();
+  } else if (commit_in_ == 0 && juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown()) {
+    commit_in_ = 1;  // still dragging: wait
+  }
+}
+
+void FxEditor::update_buttons() {
+  undo_.setEnabled(proc_.can_undo());
+  redo_.setEnabled(proc_.can_redo());
+  a_.setToggleState(proc_.ab() == 0, juce::dontSendNotification);
+  b_.setToggleState(proc_.ab() == 1, juce::dontSendNotification);
+  copy_.setButtonText(proc_.ab() == 0 ? "Copy to B" : "Copy to A");
+}
 FxEditor::~FxEditor() {
   stopTimer();
+  content_.removeMouseListener(this);
+  proc_.history_commit();
   setLookAndFeel(nullptr);
 }
 void FxEditor::paint(juce::Graphics& g) { g.fillAll(colours::bg); }
@@ -299,7 +368,7 @@ void FxEditor::Content::paint(juce::Graphics& g) {
   g.drawText(e_.title_, 20, 22, 300, 26, juce::Justification::left);
   g.setColour(dim);
   g.setFont(juce::FontOptions(13.0f));
-  g.drawText(e_.subtitle_, 200, 22, getWidth() - 220, 26, juce::Justification::right);
+  g.drawText(e_.subtitle_, 180, 22, getWidth() - 480, 26, juce::Justification::right);  // ends before the header buttons
   e_.paint_content(g);
 }
 

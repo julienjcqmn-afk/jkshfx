@@ -80,7 +80,22 @@ class FxProcessor : public juce::AudioProcessor {
 
   juce::AudioProcessorValueTreeState apvts;
 
+  // undo/redo and A/B comparison (message thread only; kept while the plug-in is loaded, not saved in projects)
+  void history_commit();  // remembers the current settings if they changed since the last step
+  bool can_undo() const { return hist_pos_ > 0; }
+  bool can_redo() const { return hist_pos_ >= 0 && hist_pos_ + 1 < int(hist_.size()); }
+  void undo();
+  void redo();
+  int ab() const { return ab_; }
+  void ab_switch(int slot);  // 0 = A, 1 = B: keeps the current settings in the slot you leave
+  void ab_copy();            // copies the current settings to the other slot
+
  private:
+  void load_state(const juce::ValueTree&);
+  std::vector<juce::ValueTree> hist_;
+  int hist_pos_ = -1;
+  juce::ValueTree slot_[2];
+  int ab_ = 0;
   static BusesProperties buses(const Options&);
   Options opts_;
   std::map<std::string, std::atomic<float>*, std::less<>> params_;
@@ -190,8 +205,13 @@ class FxEditor : public juce::AudioProcessorEditor, private juce::Timer {
    private:
     FxEditor& e_;
   };
-  void timerCallback() override { tick(); for (auto& m : meters_) m->repaint(); }
+  void timerCallback() override;
+  void mouseUp(const juce::MouseEvent&) override { commit_in_ = 4; }
+  void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override { commit_in_ = 15; }
+  void update_buttons();
   Content content_{*this};
+  juce::TextButton undo_{"Undo"}, redo_{"Redo"}, a_{"A"}, b_{"B"}, copy_;
+  int commit_in_ = 0;  // ticks until the settings are remembered as an undo step (after a click or scroll)
   juce::String title_, subtitle_;
   int design_w_, design_h_;
   std::vector<std::unique_ptr<juce::Component>> owned_;

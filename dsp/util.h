@@ -135,24 +135,23 @@ struct Analog2 {
 // same modulation-safe Svf structure.
 namespace detail {
 struct Fit { double b0, b1, b2, err; };
-// fitting frequencies: 64 points, log-spaced from 20 Hz to just below half the sample rate (computed once per rate)
-struct Grid {
+}  // namespace detail
+// fitting frequencies for set_matched: 64 points, log-spaced from 20 Hz to just below half the sample rate. Owners
+// (the EQ engine) keep one per sample rate; without one, set_matched builds it on the stack (display, tests).
+struct FitGrid {
   static constexpr int kN = 64;
   double sr = 0, f[kN], p0[kN], p1[kN], p2[kN];
-  static const Grid& at(double rate) {
-    thread_local Grid g;  // plain arrays: no allocation on the audio thread
-    if (g.sr != rate) {
-      g.sr = rate;
-      for (int i = 0; i < kN; ++i) {
-        g.f[i] = 20 * std::pow(rate * 0.49 / 20, i / double(kN - 1));
-        g.p1[i] = std::pow(std::sin(kPi * g.f[i] / rate), 2); g.p0[i] = 1 - g.p1[i]; g.p2[i] = 4 * g.p0[i] * g.p1[i];
-      }
+  void init(double rate) {
+    sr = rate;
+    for (int i = 0; i < kN; ++i) {
+      f[i] = 20 * std::pow(rate * 0.49 / 20, i / double(kN - 1));
+      p1[i] = std::pow(std::sin(kPi * f[i] / rate), 2); p0[i] = 1 - p1[i]; p2[i] = 4 * p0[i] * p1[i];
     }
-    return g;
   }
 };
-inline Fit fit_zeros(const Analog2& an, Svf::Type t, double a1, double a2, double freq, double sr) {
-  const Grid& G = Grid::at(sr);
+namespace detail {
+inline Fit fit_zeros(const Analog2& an, Svf::Type t, double a1, double a2, double freq, double sr, const FitGrid& G) {
+  using Grid = FitGrid;
   const double A0 = (1 + a1 + a2) * (1 + a1 + a2), A1 = (1 - a1 + a2) * (1 - a1 + a2), A2 = -4 * a2;
   const int nu = t == Svf::HighPass ? 1 : t == Svf::BandPass ? 2 : 3;  // high pass: double zero at 0 Hz
   double T[Grid::kN], M[3][3] = {}, v[3] = {};
@@ -218,7 +217,10 @@ inline Fit fit_zeros(const Analog2& an, Svf::Type t, double a1, double a2, doubl
 }
 }  // namespace detail
 
-inline void set_matched(Svf& f, Svf::Type t, double freq, double q, double gain_db, double sr) {
+inline void set_matched(Svf& f, Svf::Type t, double freq, double q, double gain_db, double sr,
+                        const FitGrid* grid = nullptr) {
+  FitGrid local;
+  if (!grid || grid->sr != sr) { local.init(sr); grid = &local; }
   const double nyq = sr / 2;
   freq = std::clamp(freq, 1.0, nyq * 0.995);
   q = std::max(q, 0.025);
@@ -232,13 +234,13 @@ inline void set_matched(Svf& f, Svf::Type t, double freq, double q, double gain_
     f.set_biquad(sc, -2 * c * sc, sc, a1, a2);
     return;
   }
-  detail::Fit best = detail::fit_zeros(an, t, a1, a2, freq, sr);
+  detail::Fit best = detail::fit_zeros(an, t, a1, a2, freq, sr, *grid);
   Svf blt;
   if (best.err > 0.5) {  // try the bilinear poles as well
     blt.set(t, freq, q, gain_db, sr);
     const double d2 = 1 / (blt.g * blt.g), d1 = blt.k / blt.g, d0 = 1, n = d0 + d1 + d2;
     const double c1 = (2 * d0 - 2 * d2) / n, c2 = (d0 - d1 + d2) / n;
-    const detail::Fit other = detail::fit_zeros(an, t, c1, c2, freq, sr);
+    const detail::Fit other = detail::fit_zeros(an, t, c1, c2, freq, sr, *grid);
     if (other.err < best.err) { best = other; a1 = c1; a2 = c2; }
     // neither fits (a very narrow shelf at the very top): the plain bilinear shelf is closer there
     if (best.err > 3 && (t == Svf::LowShelf || t == Svf::HighShelf)) { f = blt; return; }
