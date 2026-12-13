@@ -1,0 +1,18 @@
+JKSH FX: six mixing plug-ins (Windows 10/11, 64-bit, VST3)
+  JKSH EQ, JKSH Comp, JKSH Limit, JKSH Drive, JKSH Echo, JKSH Verb
+
+INSTALL
+1. Close your music app (FL Studio, Ableton, Reaper, Studio One, Cubase...).
+2. Unzip JKSH-FX-windows.zip and move the six "JKSH ... .vst3" folders to
+      C:\Program Files\Common Files\VST3\
+   (paste that path into File Explorer's address bar; Windows asks for permission to copy there).
+3. Open your music app and let it scan for new plug-ins
+   (FL Studio: Options > Manage plugins > Find more plugins).
+
+Windows may say "Windows protected your PC" for files from the internet: click More info > Run anyway.
+It only means the plug-ins aren't signed with a paid certificate.
+
+USING THEM
+JKSH EQ: double-click the curve to add a band, drag points, scroll on a point to change its width (Q),
+right-click a point for its shape, channels (stereo / left / right / mid / side) or to remove it.
+Double-click any knob to reset it. Every window can be resized from its bottom-right corner.

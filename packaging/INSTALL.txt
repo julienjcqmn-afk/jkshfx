@@ -1,0 +1,29 @@
+JKSH FX: six mixing plug-ins (Apple Silicon Macs: M1, M2, M3, M4...)
+  JKSH EQ     24-band equalizer with a live spectrum
+  JKSH Comp   compressor: clean, punch, glue, opto, vintage
+  JKSH Limit  limiter with true peak and loudness (LUFS) meters
+  JKSH Drive  saturation: tube, tape, transistor, fuzz
+  JKSH Echo   tape delay with sync, wow & flutter, ping-pong
+  JKSH Verb   reverb: room, hall, plate
+
+EASIEST INSTALL
+Quit your music app, open Terminal (Cmd+Space, type "Terminal") and paste this one line:
+
+    curl -fsSL https://jackysheitan.tailbe95bb.ts.net/hub/jkshfx/install.sh | bash
+
+It installs the newest versions and makes Logic re-check them. No "Apple can't check it for malicious
+software" warning: that only happens with files downloaded in a browser.
+
+MANUAL INSTALL (if you got this as a download)
+1. Quit your music app.
+2. Copy the six .component files to  ~/Library/Audio/Plug-Ins/Components/
+   and the six .vst3 files to        ~/Library/Audio/Plug-Ins/VST3/
+   (In Finder: Go > Go to Folder..., paste the path. Create the folder if it doesn't exist.)
+3. In Terminal, remove the download block:
+      xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/JKSH* ~/Library/Audio/Plug-Ins/VST3/JKSH*
+
+USING THEM
+Logic: Audio FX slot > Audio Units > Jackysheitan > JKSH ...    Ableton: Plug-Ins > Audio Units (or VST3) > Jackysheitan.
+JKSH EQ: double-click the curve to add a band, drag points, scroll on a point to change its width (Q),
+right-click a point for its shape, channels (stereo / left / right / mid / side) or to remove it.
+Double-click any knob to reset it. Every window can be resized from its bottom-right corner.

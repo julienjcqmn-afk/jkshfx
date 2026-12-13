@@ -1,0 +1,44 @@
+// JKSH EQ: 24-band equalizer with a live spectrum; bands are added and shaped on the curve.
+#pragma once
+#include <juce_dsp/juce_dsp.h>
+#include "../../common/Fx.h"
+#include "../../dsp/eq.h"
+
+namespace jksh::eqp {
+
+// the newest audio, for the spectrum display (written by the audio thread, read by the editor)
+struct Tap {
+  static constexpr int kSize = 1 << 14;
+  std::array<float, kSize> buf{};
+  std::atomic<uint32_t> written{0};
+  void push(const float* l, const float* r, int n) {
+    uint32_t w = written.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) buf[(w + uint32_t(i)) & (kSize - 1)] = r ? 0.5f * (l[i] + r[i]) : l[i];
+    written.store(w + uint32_t(n), std::memory_order_release);
+  }
+  // copies the last n samples (n <= kSize)
+  void latest(float* out, int n) const {
+    const uint32_t w = written.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) out[i] = buf[(w - uint32_t(n) + uint32_t(i)) & (kSize - 1)];
+  }
+};
+
+juce::String band_id(int band, const char* what);  // band 0..23 -> "b1_freq" etc.
+
+class Processor : public FxProcessor {
+ public:
+  Processor();
+  void prepareToPlay(double sr, int block) override;
+  void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+  juce::AudioProcessorEditor* createEditor() override;
+  jfx::eq::BandParams band(int i) const;
+  double rate() const { return rate_; }
+  Tap pre, post;
+
+ private:
+  jfx::eq::Engine engine_;
+  double rate_ = 48000;
+  std::array<std::array<std::atomic<float>*, 7>, jfx::eq::kBands> raw_{};  // on, type, freq, gain, q, slope, place
+};
+
+}  // namespace jksh::eqp

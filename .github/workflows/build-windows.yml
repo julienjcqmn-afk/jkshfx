@@ -1,0 +1,49 @@
+name: Build Windows plug-ins
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0   # full history: the build number is the commit count, the same on Mac and Windows
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DJKSH_BUILD=$(git rev-list --count HEAD)
+
+      - name: Build (tests, 6 x VST3)
+        run: |
+          T="--target dsp_tests --target fx_plugin_test"
+          for p in EQ Comp Limit Drive Echo Verb; do T="$T --target Jksh${p}_VST3"; done
+          cmake --build build --config Release $T -- -m -v:minimal
+
+      - name: Tests (sound engines, then every whole plug-in)
+        run: |
+          ./build/Release/dsp_tests.exe
+          "$(find build -name fx_plugin_test.exe -type f | head -1)"
+
+      - name: Package
+        run: |
+          mkdir -p dist/pkg
+          find build -type d -path "*Release*" -name "JKSH *.vst3" -prune -exec cp -R {} dist/pkg/ \;
+          ls dist/pkg
+          [ "$(ls -d dist/pkg/*.vst3 | wc -l)" -eq 6 ]
+          cp packaging/INSTALL-windows.txt dist/pkg/INSTALL.txt
+          (cd dist/pkg && 7z a -tzip ../JKSH-FX-windows.zip *.vst3 INSTALL.txt > /dev/null)
+          cp packaging/INSTALL-windows.txt dist/
+          rm -rf dist/pkg
+          echo "0.1.$(git rev-list --count HEAD)" > dist/version.txt; ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JkshFX-windows
+          path: dist/
