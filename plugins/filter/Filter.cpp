@@ -215,10 +215,8 @@ class Editor : public FxEditor {
   void tick() override {
     const bool sync = p_.on("lfo_sync"), peak = p_.index("type") == filt::Peak;
     if (rate_.isEnabled() == sync) { rate_.setEnabled(!sync); rate_.setAlpha(sync ? 0.4f : 1.0f); note_.setEnabled(sync); note_.setAlpha(sync ? 1.0f : 0.4f); }
-    if (peak_.isEnabled() != peak) {
-      peak_.setEnabled(peak); peak_.setAlpha(peak ? 1.0f : 0.4f);
-      slope_.setEnabled(!peak); slope_.setAlpha(peak ? 0.4f : 1.0f);  // a peak is one bell: the slope doesn't apply
-    }
+    if (peak_.isEnabled() != peak) { peak_.setEnabled(peak); peak_.setAlpha(peak ? 1.0f : 0.4f); }
+    if (slope_.isEnabled() == peak) { slope_.setEnabled(!peak); slope_.setAlpha(peak ? 0.4f : 1.0f); }  // a peak is one bell
     display_.repaint();
   }
 

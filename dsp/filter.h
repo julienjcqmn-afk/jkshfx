@@ -45,7 +45,7 @@ class Engine {
     for (auto& ch : f_) for (auto& s : ch) s.reset();
     phase_ = 0; env_ = 0; cnt_ = 0;
     rnd_[0] = rnd_[1] = rnd_to_[0] = rnd_to_[1] = 0;
-    prev_ph_[0] = prev_ph_[1] = 0;
+    prev_ph_[0] = prev_ph_[1] = 1;  // so the first retune counts as a new cycle: the random LFO starts moving at once
     first_ = true;
   }
   void set(const Params& p) {
@@ -95,7 +95,8 @@ class Engine {
       double ph = phase_ + (c == 1 ? p_.lfo_phase_deg / 360.0 : 0);
       ph -= std::floor(ph);
       // each channel takes its next random value when its own cycle starts again (also after a tempo-sync jump)
-      if (ph < prev_ph_[c]) { rnd_[c] = rnd_to_[c]; rnd_to_[c] = rng_.next(); }
+      // (a real wrap jumps back by most of a cycle; turning the stereo phase down only moves it a little)
+      if (prev_ph_[c] - ph > 0.5) { rnd_[c] = rnd_to_[c]; rnd_to_[c] = rng_.next(); }
       prev_ph_[c] = ph;
       // random: glide from the last value to the next over the first quarter of each cycle (no clicks)
       double rnd = rnd_to_[c];
