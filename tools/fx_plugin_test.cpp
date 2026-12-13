@@ -12,6 +12,7 @@
 #include "../plugins/eq/Eq.h"
 #include "../plugins/limit/Limit.h"
 #include "../plugins/multi/Multi.h"
+#include "../plugins/deess/DeEss.h"
 #include "../plugins/verb/Verb.h"
 
 using namespace jksh;
@@ -359,6 +360,22 @@ int main(int argc, char** argv) {
          check(measured_latency(p) <= 3, "no latency (the crossovers only turn the phase: a click peaks within 3 samples)", measured_latency(p));
          set_param(p, "b2_thr", -20); set_param(p, "b2_ratio", 2); set_param(p, "b2_att", 10); set_param(p, "b3_thr", -20);
          set_param(p, "x1", 120); set_param(p, "x2", 1000);
+       }},
+      {"JKSH DeEss", [] { return std::unique_ptr<FxProcessor>(new des::Processor()); },
+       [sr](FxProcessor& p) {
+         // a loud 8 kHz tone is turned down by the range; 300 Hz is left alone; latency follows the lookahead
+         set_param(p, "freq", 5000); set_param(p, "threshold", -30); set_param(p, "range", 8); set_param(p, "lookahead", 0);
+         auto s = run(p, sine(48000, 8000, 0.316f, sr), 512);
+         const double g = rms_db(s, 0, 24000, 48000) - jfx::gain_to_db(0.316 / std::sqrt(2.0));
+         check(std::abs(g + 8) < 1, "loud 8 kHz: down by the range", g);
+         auto lo = run(p, sine(48000, 300, 0.316f, sr), 512);
+         const double l = rms_db(lo, 0, 24000, 48000) - jfx::gain_to_db(0.316 / std::sqrt(2.0));
+         check(std::abs(l) < 0.3, "300 Hz untouched", l);
+         set_param(p, "lookahead", 2); set_param(p, "threshold", 0);
+         juce::AudioBuffer<float> dummy(2, 512); dummy.clear(); juce::MidiBuffer midi; p.processBlock(dummy, midi);
+         check(p.getLatencySamples() == 96 && measured_latency(p) == 96, "lookahead 2 ms: 96 samples reported and measured",
+               measured_latency(p));
+         set_param(p, "lookahead", 1); set_param(p, "threshold", -30);
        }},
       {"JKSH Limit", [] { return std::unique_ptr<FxProcessor>(new lim::Processor()); },
        [sr](FxProcessor& p) {

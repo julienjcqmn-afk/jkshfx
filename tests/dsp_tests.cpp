@@ -11,6 +11,7 @@
 #include "../dsp/echo.h"
 #include "../dsp/eq.h"
 #include "../dsp/multiband.h"
+#include "../dsp/deess.h"
 #include "../dsp/eqmatch.h"
 #include "../dsp/limiter.h"
 #include "../dsp/verb.h"
@@ -526,6 +527,67 @@ static void test_multiband() {
   }
 }
 
+// ---------- de-esser ----------
+// level change (dB) of tone f in the output, with an optional second tone mixed in
+static double de_run(deess::Engine& e, double f, double amp, double f2 = 0, double amp2 = 0, double* g2 = nullptr) {
+  const int n = int(SR);
+  std::vector<float> a(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) a[size_t(i)] = float(amp * std::sin(2 * kPi * f * i / SR) + amp2 * std::sin(2 * kPi * f2 * i / SR));
+  auto b = a;
+  float* ch[2] = {a.data(), b.data()};
+  e.reset();
+  for (int pos = 0; pos < n; pos += 256) {
+    float* c2[2] = {ch[0] + pos, ch[1] + pos};
+    e.process(c2, 2, std::min(256, n - pos));
+  }
+  if (g2) *g2 = gain_to_db(tone_amp(a, f2, size_t(SR / 2), size_t(SR / 2)) / amp2);
+  return gain_to_db(tone_amp(a, f, size_t(SR / 2), size_t(SR / 2)) / amp);
+}
+static void test_deess() {
+  std::printf("deess\n");
+  deess::Params p; p.freq = 5000; p.threshold = -30; p.range_db = 8;
+  {
+    deess::Engine e; e.prepare(SR); e.set(p);
+    const double g = de_run(e, 8000, db_to_gain(-10));
+    check(near(g, -8, 0.6), "loud 8 kHz: turned down by the range (8 dB)", g);
+    check(std::abs(de_run(e, 300, db_to_gain(-6))) < 0.1, "300 Hz on its own: untouched");
+    check(std::abs(de_run(e, 8000, db_to_gain(-50))) < 0.1, "quiet 8 kHz (below the threshold): untouched");
+    double low = 0;
+    de_run(e, 8000, db_to_gain(-10), 200, db_to_gain(-10), &low);
+    check(std::abs(low) < 0.5, "split: a 200 Hz tone next to the \"s\" keeps its level", low);
+  }
+  {
+    deess::Params q = p; q.split = false;
+    deess::Engine e; e.prepare(SR); e.set(q);
+    double low = 0;
+    de_run(e, 8000, db_to_gain(-10), 200, db_to_gain(-10), &low);
+    check(near(low, -8, 0.8), "wideband: the whole signal goes down with the \"s\"", low);
+  }
+  {  // relative: a quiet take with the same balance is treated like a loud one
+    deess::Params q = p; q.relative = true; q.threshold = -12;
+    deess::Engine e; e.prepare(SR); e.set(q);
+    double g_loud = 0, g_quiet = 0, dummy = 0;
+    g_loud = de_run(e, 8000, db_to_gain(-10), 300, db_to_gain(-10), &dummy);
+    g_quiet = de_run(e, 8000, db_to_gain(-40), 300, db_to_gain(-40), &dummy);
+    check(g_loud < -4 && std::abs(g_loud - g_quiet) < 0.5, "relative: same reduction on a loud and a quiet take", g_quiet);
+  }
+  {  // at rest the output is exactly the input (split complement), and lookahead is reported and real
+    deess::Params q = p; q.threshold = 0; q.lookahead_ms = 2;
+    deess::Engine e; e.prepare(SR); e.set(q);
+    check(e.latency() == 96, "lookahead 2 ms = 96 samples of latency", e.latency());
+    Rng rng(2);
+    std::vector<float> a(4096), b(4096);
+    for (auto& v : a) v = 0.1f * rng.next();
+    b = a;
+    auto in = a;
+    float* ch[2] = {a.data(), b.data()};
+    e.process(ch, 2, 4096);
+    double err = 0;
+    for (size_t i = 96; i < 4096; ++i) err = std::max(err, double(std::abs(a[i] - in[i - 96])));
+    check(err < 1e-5, "nothing to reduce: output = input, delayed by the lookahead", err);
+  }
+}
+
 static void test_comp() {
   std::printf("comp\n");
   for (int style = 0; style < comp::kStyles; ++style) {
@@ -867,7 +929,7 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"multiband", test_multiband}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"multiband", test_multiband}, {"deess", test_deess}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
     if ((only.empty() && t.first != std::string("eqcpu")) || only == t.first) t.second();
