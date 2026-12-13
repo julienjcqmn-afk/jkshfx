@@ -64,6 +64,7 @@ if(JKSH_PLUGINS)
   jksh_fx(JkshDeEss "JKSH DeEss" JDs1 deess DeEss.cpp Fx Dynamics)
   jksh_fx(JkshGate "JKSH Gate" JGt1 gate Gate.cpp Fx Dynamics)
   jksh_fx(JkshMultiDrive "JKSH MultiDrive" JMd1 mdrive MultiDrive.cpp Fx Distortion)
+  jksh_fx(JkshFilter "JKSH Filter" JFl1 filter Filter.cpp Fx Filter)
 
   # runs every plug-in without a host: audio checks, state, layouts, timing, screenshots
   juce_add_console_app(fx_plugin_test PRODUCT_NAME "fx_plugin_test")

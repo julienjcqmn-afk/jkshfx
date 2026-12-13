@@ -14,6 +14,7 @@
 #include "../dsp/deess.h"
 #include "../dsp/gate.h"
 #include "../dsp/multidrive.h"
+#include "../dsp/filter.h"
 #include "../dsp/eqmatch.h"
 #include "../dsp/limiter.h"
 #include "../dsp/verb.h"
@@ -714,6 +715,64 @@ static void test_multidrive() {
   }
 }
 
+// ---------- filter with LFO and envelope ----------
+static double filt_gain(filt::Engine& e, double f, double amp = 0.05) {
+  const int n = int(SR);
+  auto a = sine(f, amp, n), b = a;
+  float* ch[2] = {a.data(), b.data()};
+  e.reset();
+  e.process(ch, 2, n);
+  return gain_to_db(tone_amp(a, f, size_t(SR / 2), size_t(SR / 2)) / amp);
+}
+static void test_filter() {
+  std::printf("filter\n");
+  filt::Params p; p.cutoff = 1000; p.reso = 0;
+  {
+    filt::Engine e; e.prepare(SR); e.set(p);
+    const double pass = filt_gain(e, 100), stop = filt_gain(e, 4000);
+    check(std::abs(pass) < 0.5 && stop < -40, "24 dB/oct low-pass at 1 kHz: 100 Hz passes, 4 kHz (2 octaves up) down > 40 dB", stop);
+    filt::Params q = p; q.steep = false; e.set(q);
+    const double stop12 = filt_gain(e, 4000);
+    check(stop12 < -20 && stop12 > -30, "12 dB/oct: 2 octaves up about -24 dB", stop12);
+    q = p; q.type = filt::HighPass; e.set(q);
+    check(filt_gain(e, 100) < -40 && std::abs(filt_gain(e, 8000)) < 0.5, "high-pass: lows gone, highs kept");
+    q = p; q.reso = 0.8; e.set(q);
+    check(filt_gain(e, 1000) > 6, "resonance: a peak at the cutoff", filt_gain(e, 1000));
+  }
+  {  // LFO: the cutoff swings depth octaves both ways; the right channel follows the stereo phase
+    filt::Params q = p; q.lfo_hz = 2; q.lfo_depth_oct = 2; q.lfo_phase_deg = 180;
+    filt::Engine e; e.prepare(SR); e.set(q);
+    std::vector<float> a(512, 0.0f), b(512, 0.0f);
+    double lo = 1e9, hi = 0, worst_sum = 0;
+    for (int k = 0; k < int(SR) / 512; ++k) {
+      float* ch[2] = {a.data(), b.data()};
+      e.process(ch, 2, 512);
+      lo = std::min(lo, e.cutoff_now(0)); hi = std::max(hi, e.cutoff_now(0));
+      worst_sum = std::max(worst_sum, std::abs(std::log2(e.cutoff_now(0) / 1000) + std::log2(e.cutoff_now(1) / 1000)));
+    }
+    check(near(std::log2(lo / 1000), -2, 0.1) && near(std::log2(hi / 1000), 2, 0.1), "LFO depth 2 octaves: 250 Hz .. 4 kHz", lo);
+    check(worst_sum < 0.15, "stereo phase 180: right goes up while left goes down", worst_sum);
+  }
+  {  // envelope: a loud input opens the filter, silence leaves it at the cutoff
+    filt::Params q = p; q.env_depth_oct = 3; q.env_att_ms = 1;
+    filt::Engine e; e.prepare(SR); e.set(q);
+    auto a = sine(200, 0.9, 9600), b = a;
+    float* ch[2] = {a.data(), b.data()};
+    e.process(ch, 2, 9600);
+    const double open = e.cutoff_now(0);
+    check(open > 6000, "envelope +3 octaves: a loud input opens 1 kHz to ~8 kHz", open);
+    std::vector<float> z(96000, 0.0f), z2(96000, 0.0f);
+    float* zc[2] = {z.data(), z2.data()};
+    e.process(zc, 2, 96000);
+    check(near(e.cutoff_now(0), 1000, 30), "envelope: back to the cutoff in silence", e.cutoff_now(0));
+  }
+  {  // mix 0: untouched
+    filt::Params q = p; q.mix = 0;
+    filt::Engine e; e.prepare(SR); e.set(q);
+    check(std::abs(filt_gain(e, 4000)) < 0.01, "mix 0: untouched");
+  }
+}
+
 static void test_comp() {
   std::printf("comp\n");
   for (int style = 0; style < comp::kStyles; ++style) {
@@ -1055,7 +1114,7 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"multiband", test_multiband}, {"deess", test_deess}, {"gate", test_gate}, {"multidrive", test_multidrive}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"multiband", test_multiband}, {"deess", test_deess}, {"gate", test_gate}, {"multidrive", test_multidrive}, {"filter", test_filter}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
     if ((only.empty() && t.first != std::string("eqcpu")) || only == t.first) t.second();

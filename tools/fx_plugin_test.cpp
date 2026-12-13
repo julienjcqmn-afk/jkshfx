@@ -15,6 +15,7 @@
 #include "../plugins/deess/DeEss.h"
 #include "../plugins/gate/Gate.h"
 #include "../plugins/mdrive/MultiDrive.h"
+#include "../plugins/filter/Filter.h"
 #include "../plugins/verb/Verb.h"
 
 using namespace jksh;
@@ -186,7 +187,8 @@ static void test_plugin(const Plugin& pl, const juce::String& shots) {
   {
     auto q = pl.make();
     prepare(*q, 48000, 512);
-    if (std::string(pl.name) == "JKSH Echo" || std::string(pl.name) == "JKSH Verb") set_param(*q, "mix", 0);
+    if (std::string(pl.name) == "JKSH Echo" || std::string(pl.name) == "JKSH Verb" || std::string(pl.name) == "JKSH Filter")
+      set_param(*q, "mix", 0);  // their sound smears a click by design: measure the path itself
     const int m = measured_latency(*q);
     // crossovers (Multi...) turn the phase, which moves a click's peak by a sample or two without delaying anything
     const int tol = std::string(pl.name).find("Multi") != std::string::npos ? 2 : 0;
@@ -418,6 +420,20 @@ int main(int argc, char** argv) {
          set_param(p, "b1_drive", 6);
          check(std::abs(measured_latency(p) - p.getLatencySamples()) <= 2, "latency reported = measured",
                measured_latency(p));
+       }},
+      {"JKSH Filter", [] { return std::unique_ptr<FxProcessor>(new flt::Processor()); },
+       [sr](FxProcessor& p) {
+         set_param(p, "cutoff", 1000); set_param(p, "reso", 0); set_param(p, "lfo_depth", 0); set_param(p, "env_amount", 0);
+         auto lo = run(p, sine(48000, 100, 0.1f, sr), 512), hi = run(p, sine(48000, 4000, 0.1f, sr), 512);
+         const double gl = rms_db(lo, 0, 24000, 48000) - jfx::gain_to_db(0.1 / std::sqrt(2.0));
+         const double gh = rms_db(hi, 0, 24000, 48000) - jfx::gain_to_db(0.1 / std::sqrt(2.0));
+         check(std::abs(gl) < 0.5 && gh < -40, "low-pass 1 kHz: 100 Hz passes, 4 kHz down > 40 dB", gh);
+         // synced LFO without a host: 120 BPM, 1/4 -> 2 Hz; the cutoff moves
+         set_param(p, "lfo_depth", 2);
+         run(p, sine(48000, 100, 0.1f, sr), 512);
+         auto* fp = dynamic_cast<flt::Processor*>(&p);
+         check(fp && std::abs(fp->params().lfo_hz - 2) < 1e-9, "sync 1/4 at 120 BPM = 2 Hz", fp ? fp->params().lfo_hz : -1);
+         set_param(p, "lfo_depth", 0); set_param(p, "reso", 30);
        }},
       {"JKSH Limit", [] { return std::unique_ptr<FxProcessor>(new lim::Processor()); },
        [sr](FxProcessor& p) {
