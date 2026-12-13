@@ -183,6 +183,27 @@ static void test_comp() {
     const double at = gain_to_db(a[size_t(SR / 10 + SR * 0.010)]);
     check(near(at, -19, 2), "attack: 63% of the reduction after the attack time", at);
   }
+  {  // Glue: a short peak lets go quickly, a long squeeze lets go slowly
+    auto recovery = [](int burst_ms) {
+      comp::Engine c;
+      c.prepare(SR, 512);
+      comp::Params p;
+      p.threshold = -30; p.ratio = 10; p.knee_db = 0; p.attack_ms = 1; p.release_ms = 50; p.style = comp::Glue;
+      c.set(p);
+      const int burst = int(SR * burst_ms / 1000), n = burst + int(SR);
+      std::vector<float> a(size_t(n), 0.01f);  // quiet level (-40 dB): no compression
+      for (int i = 0; i < burst; ++i) a[size_t(i)] = 1.0f;
+      float* ch[1] = {a.data()};
+      c.process(ch, 1, nullptr, 0, n);
+      // time after the burst until the quiet signal is back within 3 dB
+      for (int i = burst; i < n; ++i)
+        if (std::abs(a[size_t(i)]) > 0.01f * 0.708f) return double(i - burst) / SR * 1000;
+      return 1e9;
+    };
+    const double fast = recovery(5), slow = recovery(1500);
+    std::printf("    recovery: %.0f ms after a 5 ms peak, %.0f ms after a 1.5 s squeeze\n", fast, slow);
+    check(fast < 300 && slow > 1.5 * fast, "Glue: quick release after a short peak, slower after a long squeeze", slow / fast);
+  }
   {  // ratio 1 and mix 0 leave the sound untouched
     comp::Engine c;
     c.prepare(SR, 512);

@@ -67,7 +67,7 @@ void Processor::prepareToPlay(double sr, int) {
 void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
   juce::ScopedNoDenormals nd;
   const int nch = std::min(2, main_out()), n = buffer.getNumSamples();
-  if (n == 0) return;
+  if (n == 0 || nch <= 0) return;
   meter_in(buffer, nch);
   float* ch[2] = {buffer.getWritePointer(0), nch > 1 ? buffer.getWritePointer(1) : nullptr};
   if (index("analyzer") == 2) pre.push(ch[0], ch[1], n);
@@ -89,6 +89,7 @@ class Display : public juce::Component {
     spec_post_.assign(kPoints, -120.0f);
     spec_pre_.assign(kPoints, -120.0f);
   }
+  void resized() override { plot_ = getLocalBounds().toFloat().reduced(34, 14).withTrimmedBottom(10); }
   int selected() const { return selected_; }
   void select(int b) {
     if (b == selected_) return;
@@ -108,7 +109,6 @@ class Display : public juce::Component {
     const auto r = getLocalBounds().toFloat();
     g.setColour(panel);
     g.fillRoundedRectangle(r, 8);
-    plot_ = r.reduced(34, 14).withTrimmedBottom(10);
     const double range = range_db();
     // grid
     g.setFont(juce::FontOptions(11.0f));
@@ -156,10 +156,12 @@ class Display : public juce::Component {
     for (int b = 0; b < eq::kBands; ++b) {
       const auto bp = p_.band(b);
       if (!bp.on) continue;
+      eq::BandFilter bf;  // designed once, evaluated at every point
+      bf.design(bp.type, bp.freq, bp.gain, bp.q, bp.slope, sr);
       juce::Path pth;
       for (int i = 0; i < kPoints; ++i) {
         const double f = f_of_point(i);
-        const double db = gain_to_db(std::abs(eq::band_response(bp, f, sr)));
+        const double db = gain_to_db(std::abs(bf.response(f, sr)));
         if (bp.place == eq::Stereo || bp.place == eq::Mid || bp.place == eq::Left || bp.place == eq::Right) total[size_t(i)] += db;
         const float x = plot_.getX() + plot_.getWidth() * float(i) / float(kPoints - 1), y = y_of(db);
         if (i == 0) pth.startNewSubPath(x, y); else pth.lineTo(x, y);
@@ -246,7 +248,9 @@ class Display : public juce::Component {
     const float x = start_pos.x + float(e.getDistanceFromDragStartX()) * fine;
     const float y = start_pos.y + float(e.getDistanceFromDragStartY()) * fine;
     set(drag_, "freq", float(std::clamp(f_of_x(x), 10.0, 22000.0)));
-    if (has_gain(start_.type)) set(drag_, "gain", float(std::clamp(db_of_y(y), -30.0, 30.0)));
+    // the tilt's point sits at half its gain (the curve's height at that frequency)
+    const double scale = start_.type == eq::Tilt ? 2.0 : 1.0;
+    if (has_gain(start_.type)) set(drag_, "gain", float(std::clamp(db_of_y(y) * scale, -30.0, 30.0)));
     repaint();
   }
   void mouseUp(const juce::MouseEvent&) override {

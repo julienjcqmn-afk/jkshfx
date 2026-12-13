@@ -56,7 +56,7 @@ void Processor::prepareToPlay(double sr, int block) {
 void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
   juce::ScopedNoDenormals nd;
   const int nch = std::min(2, main_out()), n = buffer.getNumSamples();
-  if (!os_ || n == 0) return;
+  if (!os_ || n == 0 || nch <= 0) return;
   for (int c = main_in(); c < nch; ++c) buffer.copyFrom(c, 0, buffer, 0, 0, n);
   meter_in(buffer, nch);
   const auto p = params();

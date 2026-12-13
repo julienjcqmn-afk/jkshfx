@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -61,9 +62,14 @@ class FxProcessor : public juce::AudioProcessor {
   void setStateInformation(const void*, int) override;
   void releaseResources() override {}
 
-  float value(const char* id) const { return params_.at(id)->load(std::memory_order_relaxed); }
-  int index(const char* id) const { return int(std::lround(value(id))); }
-  bool on(const char* id) const { return value(id) > 0.5f; }
+  // parameter values by id; lookups build no strings (safe on the audio thread)
+  float value(std::string_view id) const {
+    const auto it = params_.find(id);
+    jassert(it != params_.end());
+    return it != params_.end() ? it->second->load(std::memory_order_relaxed) : 0.0f;
+  }
+  int index(std::string_view id) const { return int(std::lround(value(id))); }
+  bool on(std::string_view id) const { return value(id) > 0.5f; }
   // the main bus' channel count in and out
   int main_in() const { return getMainBusNumInputChannels(); }
   int main_out() const { return getMainBusNumOutputChannels(); }
@@ -77,7 +83,7 @@ class FxProcessor : public juce::AudioProcessor {
  private:
   static BusesProperties buses(const Options&);
   Options opts_;
-  std::map<std::string, std::atomic<float>*> params_;
+  std::map<std::string, std::atomic<float>*, std::less<>> params_;
 };
 
 // ---------- look ----------

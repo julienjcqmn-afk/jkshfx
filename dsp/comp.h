@@ -65,6 +65,7 @@ class Engine {
     const double att = std::max(0.02, p.attack_ms), rel = std::max(1.0, p.release_ms);
     att_ = smooth_coef(att, sr_); rel_ = smooth_coef(rel, sr_);
     rel_slow_ = smooth_coef(rel * 6, sr_);
+    att_slow_ = smooth_coef(std::max(150.0, att * 15), sr_);  // only a squeeze that lasts charges the slow follower
     rms_coef_ = smooth_coef(p.style == Glue ? 8.0 : 20.0, sr_);
     hold_coef_ = smooth_coef(1500, sr_);
   }
@@ -114,7 +115,7 @@ class Engine {
         const double target = fb ? feedback_gain(lvl[c], T, R, W) : static_gain(lvl[c], T, R, W);
         double& g = gr_[c];
         if (p_.style == Glue)  // a slow follower: once a dip has lasted, it holds the release back
-          slow_[c] = target + (slow_[c] - target) * (target < slow_[c] ? att_ : rel_slow_);
+          slow_[c] = target + (slow_[c] - target) * (target < slow_[c] ? att_slow_ : rel_slow_);
         if (target < g) {
           g = target + (g - target) * att_;
         } else if (p_.style == Glue) {  // two-speed release: fast after short peaks, slow after long squeezes
@@ -151,7 +152,7 @@ class Engine {
   std::vector<float> delay_[2];
   int delay_len_ = 1, wpos_ = 0, la_ = 0;
   double gr_[2] = {0, 0}, rms_[2] = {0, 0}, slow_[2] = {0, 0}, held_[2] = {0, 0}, last_out_[2] = {0, 0};
-  double att_ = 0, rel_ = 0, rel_slow_ = 0, rms_coef_ = 0, hold_coef_ = 0;
+  double att_ = 0, rel_ = 0, rel_slow_ = 0, att_slow_ = 0, rms_coef_ = 0, hold_coef_ = 0;
   Smoothed mix_, makeup_;
   bool first_ = true;
 };

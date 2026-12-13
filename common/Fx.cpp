@@ -231,7 +231,8 @@ void MeterBar::set(float db) {
   if (kind_ == Level) {
     shown_ = db > shown_ ? db : std::max(db, shown_ - 1.2f);  // falls ~36 dB/s
     if (db >= hold_) { hold_ = db; hold_age_ = 0; }
-    else if (++hold_age_ > 45) hold_ = std::max(shown_, hold_ - 1.0f);
+    else if (hold_age_ > 45) hold_ = std::max(shown_, hold_ - 1.0f);
+    else ++hold_age_;
   } else {
     shown_ = db < shown_ ? db : std::min(0.0f, shown_ + 0.6f);
   }

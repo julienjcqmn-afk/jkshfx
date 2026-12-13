@@ -60,7 +60,7 @@ void Processor::prepareToPlay(double sr, int) {
 void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
   juce::ScopedNoDenormals nd;
   const int nch = std::min(2, main_out()), n = buffer.getNumSamples();
-  if (n == 0) return;
+  if (n == 0 || nch <= 0) return;
   for (int c = main_in(); c < nch; ++c) buffer.copyFrom(c, 0, buffer, 0, 0, n);  // mono in, stereo out
   meter_in(buffer, nch);
   if (auto* ph = getPlayHead())
