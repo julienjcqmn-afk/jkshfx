@@ -73,7 +73,7 @@ void FxProcessor::redo() {
   load_state(hist_[ab_][size_t(++hist_pos_[ab_])]);
 }
 void FxProcessor::ab_switch(int slot) {
-  if (slot == ab_) return;
+  if (slot < 0 || slot > 1 || slot == ab_) return;
   history_commit();  // the slot you leave remembers its last change
   slot_[ab_] = apvts.copyState();
   if (!slot_[slot].isValid()) slot_[slot] = apvts.copyState();
