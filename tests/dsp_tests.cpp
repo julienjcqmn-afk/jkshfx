@@ -13,6 +13,7 @@
 #include "../dsp/multiband.h"
 #include "../dsp/deess.h"
 #include "../dsp/gate.h"
+#include "../dsp/multidrive.h"
 #include "../dsp/eqmatch.h"
 #include "../dsp/limiter.h"
 #include "../dsp/verb.h"
@@ -663,6 +664,56 @@ static void test_gate() {
   }
 }
 
+// ---------- multiband saturation (runs at 4x 48 kHz, like in the plug-in) ----------
+static std::vector<float> md_run(mdrive::Engine& e, double f, double amp, double rate) {
+  const int n = int(rate);
+  auto a = std::vector<float>(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) a[size_t(i)] = float(amp * std::sin(2 * kPi * f * i / rate));
+  auto b = a;
+  e.reset();
+  for (int pos = 0; pos < n; pos += 2048) {
+    float* c2[2] = {a.data() + pos, b.data() + pos};
+    e.process(c2, 2, std::min(2048, n - pos));
+  }
+  return a;
+}
+static void test_multidrive() {
+  std::printf("multidrive\n");
+  const double R = SR * 4;
+  // tone_amp counts in 48 kHz samples: at 4x the rate a tone f looks like f / 4
+  auto amp_at = [&](const std::vector<float>& v, double f) { return tone_amp(v, f / 4, size_t(R / 2), size_t(R / 2)); };
+  {  // mix 0: the plain band sum, flat
+    mdrive::Engine e; e.prepare(R, 2048);
+    mdrive::Params p; p.mix = 0;
+    e.set(p);
+    double worst = 0;
+    for (double f : {40.0, 150.0, 600.0, 1500.0, 4000.0, 7000.0, 15000.0})
+      worst = std::max(worst, std::abs(gain_to_db(amp_at(md_run(e, f, 0.3, R), f) / 0.3)));
+    check(worst < 0.05, "mix 0: the bands add back up flat", worst);
+  }
+  {  // drive only the low band: a 100 Hz tone gets harmonics, a 4 kHz tone stays clean
+    mdrive::Engine e; e.prepare(R, 2048);
+    mdrive::Params p;
+    for (auto& b : p.band) b.drive_db = 0;
+    p.band[0].drive_db = 24; p.band[0].style = drive::Transistor;
+    e.set(p);
+    auto lo = md_run(e, 100, 0.25, R);  // -12 dBFS: the level auto gain is set for
+    auto hi = md_run(e, 4000, 0.25, R);
+    const double h_lo = gain_to_db(amp_at(lo, 300) / amp_at(lo, 100)), h_hi = gain_to_db(amp_at(hi, 12000) / amp_at(hi, 4000));
+    check(h_lo > -25 && h_hi < h_lo - 20, "only the driven band distorts (3rd harmonic: low band vs high band)", h_hi);
+    const double lvl = gain_to_db(rms(lo, size_t(R / 2)) / (0.25 / std::sqrt(2.0)));
+    check(std::abs(lvl) < 3, "auto gain keeps the driven band's level (within 3 dB)", lvl);
+  }
+  {  // solo
+    mdrive::Engine e; e.prepare(R, 2048);
+    mdrive::Params p; p.band[2].solo = true;
+    for (auto& b : p.band) b.drive_db = 0;
+    e.set(p);
+    check(amp_at(md_run(e, 100, 0.1, R), 100) < 0.001 && std::abs(gain_to_db(amp_at(md_run(e, 15000, 0.1, R), 15000) / 0.1)) < 0.3,
+          "solo: only the soloed band is heard");
+  }
+}
+
 static void test_comp() {
   std::printf("comp\n");
   for (int style = 0; style < comp::kStyles; ++style) {
@@ -1004,7 +1055,7 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"multiband", test_multiband}, {"deess", test_deess}, {"gate", test_gate}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"multiband", test_multiband}, {"deess", test_deess}, {"gate", test_gate}, {"multidrive", test_multidrive}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
     if ((only.empty() && t.first != std::string("eqcpu")) || only == t.first) t.second();

@@ -14,6 +14,7 @@
 #include "../plugins/multi/Multi.h"
 #include "../plugins/deess/DeEss.h"
 #include "../plugins/gate/Gate.h"
+#include "../plugins/mdrive/MultiDrive.h"
 #include "../plugins/verb/Verb.h"
 
 using namespace jksh;
@@ -187,7 +188,10 @@ static void test_plugin(const Plugin& pl, const juce::String& shots) {
     prepare(*q, 48000, 512);
     if (std::string(pl.name) == "JKSH Echo" || std::string(pl.name) == "JKSH Verb") set_param(*q, "mix", 0);
     const int m = measured_latency(*q);
-    check(m == q->getLatencySamples(), "reported latency is the real delay", m);
+    // crossovers (Multi...) turn the phase, which moves a click's peak by a sample or two without delaying anything
+    const int tol = std::string(pl.name).find("Multi") != std::string::npos ? 2 : 0;
+    std::printf("    latency: reported %d, measured %d\n", q->getLatencySamples(), m);
+    check(std::abs(m - q->getLatencySamples()) <= tol, "reported latency is the real delay", m);
   }
   // state: save with random values, restore into a fresh instance
   {
@@ -403,6 +407,17 @@ int main(int argc, char** argv) {
            check(std::abs(d + 12) < 1, "ducker: loud sidechain turns the track down 12 dB", d);
          }
          set_param(p, "mode", 0); set_param(p, "threshold", -40); set_param(p, "range", 40); set_param(p, "sc_ext", 0);
+       }},
+      {"JKSH MultiDrive", [] { return std::unique_ptr<FxProcessor>(new mdr::Processor()); },
+       [sr](FxProcessor& p) {
+         // auto gain keeps the level of a -12 dBFS tone in a hard-driven band; the latency is the oversampler's
+         set_param(p, "b1_drive", 24);
+         auto out = run(p, sine(48000, 100, 0.25f, sr), 512);
+         const double g = rms_db(out, 0, 24000, 48000) - jfx::gain_to_db(0.25 / std::sqrt(2.0));
+         check(std::abs(g) < 3, "low band +24 dB drive: level kept within 3 dB", g);
+         set_param(p, "b1_drive", 6);
+         check(std::abs(measured_latency(p) - p.getLatencySamples()) <= 2, "latency reported = measured",
+               measured_latency(p));
        }},
       {"JKSH Limit", [] { return std::unique_ptr<FxProcessor>(new lim::Processor()); },
        [sr](FxProcessor& p) {

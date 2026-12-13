@@ -1,4 +1,4 @@
-JKSH FX: nine mixing plug-ins (any Mac from macOS 12: Apple Silicon and Intel)
+JKSH FX: ten mixing plug-ins (any Mac from macOS 12: Apple Silicon and Intel)
   JKSH EQ     24-band equalizer with a live spectrum
   JKSH Comp   compressor: clean, punch, glue, opto, vintage
   JKSH Limit  limiter with true peak and loudness (LUFS) meters
@@ -8,6 +8,7 @@ JKSH FX: nine mixing plug-ins (any Mac from macOS 12: Apple Silicon and Intel)
   JKSH MultiComp  multiband compressor, up to 4 bands
   JKSH DeEss  de-esser: split or wideband, relative threshold, lookahead
   JKSH Gate   gate, expander and ducker with hold, hysteresis and sidechain
+  JKSH MultiDrive  multiband saturation: a character and amount per band
 
 EASIEST INSTALL
 Quit your music app, open Terminal (Cmd+Space, type "Terminal") and paste this one line:
@@ -19,8 +20,8 @@ software" warning: that only happens with files downloaded in a browser.
 
 MANUAL INSTALL (if you got this as a download)
 1. Quit your music app.
-2. Copy the nine .component files to  ~/Library/Audio/Plug-Ins/Components/
-   and the nine .vst3 files to        ~/Library/Audio/Plug-Ins/VST3/
+2. Copy the ten .component files to  ~/Library/Audio/Plug-Ins/Components/
+   and the ten .vst3 files to        ~/Library/Audio/Plug-Ins/VST3/
    (In Finder: Go > Go to Folder..., paste the path. Create the folder if it doesn't exist.)
 3. In Terminal, remove the download block:
       xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/JKSH* ~/Library/Audio/Plug-Ins/VST3/JKSH*
