@@ -10,6 +10,7 @@
 #include "../dsp/drive.h"
 #include "../dsp/echo.h"
 #include "../dsp/eq.h"
+#include "../dsp/multiband.h"
 #include "../dsp/eqmatch.h"
 #include "../dsp/limiter.h"
 #include "../dsp/verb.h"
@@ -462,6 +463,69 @@ static void test_eq_cpu() {
   }
 }
 
+// ---------- multiband compressor ----------
+static double mb_gain_db(mb::Engine& e, double f, double amp, const std::vector<float>* sc_sig = nullptr) {
+  const int n = int(SR * 1.5);
+  auto a = sine(f, amp, n), b = a;
+  std::vector<float> s1, s2;
+  if (sc_sig) { s1 = *sc_sig; s2 = *sc_sig; }
+  float* ch[2] = {a.data(), b.data()};
+  const float* sc[2] = {sc_sig ? s1.data() : nullptr, sc_sig ? s2.data() : nullptr};
+  e.reset();
+  for (int pos = 0; pos < n; pos += 256) {
+    float* c2[2] = {ch[0] + pos, ch[1] + pos};
+    const float* s3[2] = {sc[0] ? sc[0] + pos : nullptr, sc[1] ? sc[1] + pos : nullptr};
+    e.process(c2, 2, std::min(256, n - pos), sc_sig ? s3 : nullptr, sc_sig ? 2 : 0);
+  }
+  return gain_to_db(rms(a, size_t(n / 3)) / (amp / std::sqrt(2.0)));
+}
+static void test_multiband() {
+  std::printf("multiband\n");
+  for (int nb = 2; nb <= 4; ++nb) {  // nothing compressing: the bands add back up flat
+    mb::Engine e; e.prepare(SR);
+    mb::Params p; p.bands = nb;
+    for (auto& b : p.band) b.threshold = 0;
+    e.set(p);
+    double worst = 0;
+    for (double f : {30.0, 80.0, 120.0, 300.0, 1000.0, 2500.0, 6000.0, 12000.0, 18000.0})
+      worst = std::max(worst, std::abs(mb_gain_db(e, f, 0.1)));
+    check(worst < 0.05, ("bands add back up flat (" + std::to_string(nb) + " bands)").c_str(), worst);
+  }
+  mb::Params p; p.bands = 3; p.knee_db = 0; p.xover[0] = 100; p.xover[1] = 8000;  // a wide middle band: its centre is clean
+  for (auto& b : p.band) b.threshold = 0;
+  p.band[1].threshold = -30; p.band[1].ratio = 4; p.band[1].attack_ms = 1; p.band[1].release_ms = 50;
+  {
+    mb::Engine e; e.prepare(SR); e.set(p);
+    const double g = mb_gain_db(e, 900, db_to_gain(-10));  // -10 dB in the middle band: -30 + 20/4 = -25 -> -15 dB
+    check(near(g, -15, 0.7), "middle band: ratio 4 above -30 dB gives -15 dB on a -10 dB tone", g);
+    const double lo = mb_gain_db(e, 25, db_to_gain(-10)), hi = mb_gain_db(e, 19000, db_to_gain(-10));
+    check(std::abs(lo) < 0.3 && std::abs(hi) < 0.3, "the other bands are left alone", std::max(std::abs(lo), std::abs(hi)));
+  }
+  {  // band gain, bypass, solo
+    mb::Params q = p; q.band[1].gain_db = 6; q.band[1].bypass = true;
+    mb::Engine e; e.prepare(SR); e.set(q);
+    check(std::abs(mb_gain_db(e, 400, db_to_gain(-10))) < 0.3, "bypassed band passes untouched (its gain too)");
+    q.band[1].bypass = false; q.band[1].threshold = 0; e.set(q);
+    check(near(mb_gain_db(e, 400, 0.1), 6, 0.3), "band gain +6 dB", mb_gain_db(e, 400, 0.1));
+    q.band[1].gain_db = 0; q.band[2].solo = true; e.set(q);
+    check(mb_gain_db(e, 400, 0.1) < -30 && std::abs(mb_gain_db(e, 19000, 0.1)) < 0.3, "solo: only the soloed band is heard",
+          mb_gain_db(e, 400, 0.1));
+  }
+  {  // sidechain: a loud low tone on the sidechain ducks only the low band
+    mb::Params q; q.bands = 2; q.knee_db = 0; q.sidechain = true; q.xover[0] = 1000;
+    for (auto& b : q.band) { b.threshold = -30; b.ratio = 10; b.attack_ms = 1; }
+    mb::Engine e; e.prepare(SR); e.set(q);
+    const auto sc = sine(60, 0.5, int(SR * 1.5));
+    const double low = mb_gain_db(e, 300, 0.01, &sc), high = mb_gain_db(e, 5000, 0.01, &sc);
+    check(low < -10 && std::abs(high) < 0.3, "sidechain: the low band ducks, the high band doesn't", low);
+  }
+  {  // mix 0: back to the (flat) unprocessed sum
+    mb::Params q = p; q.mix = 0;
+    mb::Engine e; e.prepare(SR); e.set(q);
+    check(std::abs(mb_gain_db(e, 400, db_to_gain(-10))) < 0.1, "mix 0: unprocessed");
+  }
+}
+
 static void test_comp() {
   std::printf("comp\n");
   for (int style = 0; style < comp::kStyles; ++style) {
@@ -803,7 +867,7 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"multiband", test_multiband}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
     if ((only.empty() && t.first != std::string("eqcpu")) || only == t.first) t.second();

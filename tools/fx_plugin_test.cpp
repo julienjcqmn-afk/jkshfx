@@ -11,6 +11,7 @@
 #include "../plugins/echo/Echo.h"
 #include "../plugins/eq/Eq.h"
 #include "../plugins/limit/Limit.h"
+#include "../plugins/multi/Multi.h"
 #include "../plugins/verb/Verb.h"
 
 using namespace jksh;
@@ -341,6 +342,23 @@ int main(int argc, char** argv) {
          auto out = run(p, sine(48000, 1000, 1.0f, sr), 512);
          const double pk = jfx::gain_to_db(out.getMagnitude(0, 24000, 24000));
          check(std::abs(pk + 15) < 2, "0 dB sine, -20 / 4:1 -> about -15 dB", pk);
+       }},
+      {"JKSH MultiComp", [] { return std::unique_ptr<FxProcessor>(new mbc::Processor()); },
+       [sr](FxProcessor& p) {
+         // a loud tone in the middle band is compressed; the same tone in the top band (left at 0 dB threshold) is not
+         set_param(p, "bands", 2); set_param(p, "knee", 0);
+         set_param(p, "x1", 120); set_param(p, "x2", 8000);
+         set_param(p, "b2_thr", -30); set_param(p, "b2_ratio", 4); set_param(p, "b2_att", 1);
+         set_param(p, "b3_thr", 0);
+         auto mid = run(p, sine(48000, 1000, 0.316f, sr), 512);
+         const double g = rms_db(mid, 0, 24000, 48000) - jfx::gain_to_db(0.316 / std::sqrt(2.0));
+         check(std::abs(g + 15) < 1, "middle band: -10 dB tone, -30 dB / 4:1 -> about -15 dB", g);
+         auto top = run(p, sine(48000, 16000, 0.316f, sr), 512);
+         const double t = rms_db(top, 0, 24000, 48000) - jfx::gain_to_db(0.316 / std::sqrt(2.0));
+         check(std::abs(t) < 0.5, "top band (threshold 0 dB) untouched", t);
+         check(measured_latency(p) <= 3, "no latency (the crossovers only turn the phase: a click peaks within 3 samples)", measured_latency(p));
+         set_param(p, "b2_thr", -20); set_param(p, "b2_ratio", 2); set_param(p, "b2_att", 10); set_param(p, "b3_thr", -20);
+         set_param(p, "x1", 120); set_param(p, "x2", 1000);
        }},
       {"JKSH Limit", [] { return std::unique_ptr<FxProcessor>(new lim::Processor()); },
        [sr](FxProcessor& p) {
