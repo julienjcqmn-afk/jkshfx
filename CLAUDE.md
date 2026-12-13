@@ -10,6 +10,6 @@
   process in chunks of the announced block size: hosts may send bigger blocks.
 - No compilers on the host: ./build.sh uses Tonebox's tonebox-dev image. GUI tests need Xvfb started by hand
   (xvfb-run hangs in that image).
-- Plug-in codes: manufacturer Jksh; JEq1 JCp1 JLm1 JDr1 JEc1 JVb1 (AU type aufx). Never change them (projects
+- Plug-in codes: manufacturer Jksh; JEq1 JCp1 JLm1 JDr1 JEc1 JVb1 JMc1 (MultiComp) (AU type aufx). Never change them (projects
   would lose the plug-ins). Parameter IDs are saved in projects too: only add, never rename.
 - Commit as jackysheitan <jackysheitan@users.noreply.github.com>.
