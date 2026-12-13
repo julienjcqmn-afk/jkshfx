@@ -82,8 +82,8 @@ class FxProcessor : public juce::AudioProcessor {
 
   // undo/redo and A/B comparison (message thread only; kept while the plug-in is loaded, not saved in projects)
   void history_commit();  // remembers the current settings if they changed since the last step
-  bool can_undo() const { return hist_pos_ > 0; }
-  bool can_redo() const { return hist_pos_ >= 0 && hist_pos_ + 1 < int(hist_.size()); }
+  bool can_undo() const { return hist_pos_[ab_] > 0; }
+  bool can_redo() const { return hist_pos_[ab_] >= 0 && hist_pos_[ab_] + 1 < int(hist_[ab_].size()); }
   void undo();
   void redo();
   int ab() const { return ab_; }
@@ -92,8 +92,8 @@ class FxProcessor : public juce::AudioProcessor {
 
  private:
   void load_state(const juce::ValueTree&);
-  std::vector<juce::ValueTree> hist_;
-  int hist_pos_ = -1;
+  std::vector<juce::ValueTree> hist_[2];  // A and B each keep their own undo history
+  int hist_pos_[2] = {-1, -1};
   juce::ValueTree slot_[2];
   int ab_ = 0;
   static BusesProperties buses(const Options&);

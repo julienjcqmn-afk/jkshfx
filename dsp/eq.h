@@ -99,6 +99,7 @@ class Engine {
  public:
   void prepare(double sr) {
     sr_ = sr;
+    if (lin_.started() && lin_.rate() != sr) lin_.stop();  // made for another rate: started again when needed
     grid_.init(sr);
     for (auto& b : bands_) {
       b.lfreq.setup(25, sr / kStep); b.gain.setup(25, sr / kStep); b.lq.setup(25, sr / kStep);

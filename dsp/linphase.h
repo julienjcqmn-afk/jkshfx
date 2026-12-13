@@ -198,8 +198,7 @@ class Stage {
     if (pending_.load() >= 0) return -1;  // the last one hasn't been picked up yet
     if (!prev_free_.load(std::memory_order_acquire)) return -1;  // a fade is still using the old one
     const int c = cur_.load(std::memory_order_acquire);      // can't change now: nothing is pending
-    for (int i = 0; i < 3; ++i) if (i != c) return i;
-    return -1;
+    return c == 0 ? 1 : 0;
   }
   // the curve per channel role -> four FIRs -> partition spectra
   void design(const Req& r, int w) {
@@ -271,7 +270,7 @@ class Stage {
   double sr_ = 48000;
   int B_ = 256, bins_ = 257, pmax_ = 64, pos_ = 0, head_ = 0, prev_ = -1, tfft_n_ = 0;
   spec::Fft fft_, wfft_, tfft_;  // audio thread / design thread / design thread (filter length)
-  Set sets_[3];
+  Set sets_[2];  // the one playing, and the one being designed (a design only starts once no fade uses the old one)
   std::vector<cd> fdlL_, fdlR_, buf_, YL_, YR_;
   std::vector<double> inL_, inR_, outL_, outR_, oL_, oR_;
   Req req_;

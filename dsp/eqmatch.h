@@ -15,7 +15,7 @@ struct MatchResult {
 // freqs: ascending, log-spaced; diff_db: reference minus track at those frequencies
 inline MatchResult match_bands(const std::vector<double>& freqs, std::vector<double> diff_db, int max_bands, double sr,
                                double amount = 1.0) {
-  const size_t n = freqs.size();
+  const size_t n = std::min(freqs.size(), diff_db.size());
   MatchResult out;
   if (n < 8) return out;
   // 1/3-octave smoothing

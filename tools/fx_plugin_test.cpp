@@ -140,7 +140,16 @@ static void test_plugin(const Plugin& pl, const juce::String& shots) {
     const bool a_back = get() > 0.99f;
     q->ab_switch(1);
     const bool b_back = get() < 0.01f;
-    check(undone && redone && a_back && b_back, "undo, redo, A/B");
+    // each slot has its own history: undo in B steps back through B's changes, never into A's settings
+    prm->setValueNotifyingHost(0.5f);
+    q->history_commit();
+    q->undo();
+    const bool b_undo = get() < 0.01f;
+    q->undo();  // B's history starts at the copy of A (1.0), and goes no further
+    const bool b_start = get() > 0.99f && !q->can_undo();
+    q->ab_switch(0);
+    const bool a_kept = get() > 0.99f && q->can_undo();
+    check(undone && redone && a_back && b_back && b_undo && b_start && a_kept, "undo, redo, A/B (own history per slot)");
   }
   // every parameter set at random, many times, with audio running
   {

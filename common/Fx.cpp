@@ -54,24 +54,27 @@ FxProcessor::FxProcessor(const Options& o, Layout layout)
 // ---------- undo / redo, A / B ----------
 void FxProcessor::history_commit() {
   auto now = apvts.copyState();
-  if (hist_pos_ >= 0 && hist_[size_t(hist_pos_)].isEquivalentTo(now)) return;
-  hist_.resize(size_t(hist_pos_ + 1));  // a new change drops the redo steps
-  hist_.push_back(now);
-  if (hist_.size() > 100) hist_.erase(hist_.begin());
-  hist_pos_ = int(hist_.size()) - 1;
+  auto& h = hist_[ab_];
+  int& pos = hist_pos_[ab_];
+  if (pos >= 0 && h[size_t(pos)].isEquivalentTo(now)) return;
+  h.resize(size_t(pos + 1));  // a new change drops the redo steps
+  h.push_back(now);
+  if (h.size() > 100) h.erase(h.begin());
+  pos = int(h.size()) - 1;
 }
 void FxProcessor::load_state(const juce::ValueTree& t) { apvts.replaceState(t.createCopy()); }
 void FxProcessor::undo() {
   history_commit();  // a change not yet remembered becomes the step you can redo
   if (!can_undo()) return;
-  load_state(hist_[size_t(--hist_pos_)]);
+  load_state(hist_[ab_][size_t(--hist_pos_[ab_])]);
 }
 void FxProcessor::redo() {
   if (!can_redo()) return;
-  load_state(hist_[size_t(++hist_pos_)]);
+  load_state(hist_[ab_][size_t(++hist_pos_[ab_])]);
 }
 void FxProcessor::ab_switch(int slot) {
   if (slot == ab_) return;
+  history_commit();  // the slot you leave remembers its last change
   slot_[ab_] = apvts.copyState();
   if (!slot_[slot].isValid()) slot_[slot] = apvts.copyState();
   load_state(slot_[slot]);
