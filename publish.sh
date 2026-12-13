@@ -37,5 +37,6 @@ publish() {
 
 FAIL=0
 publish build-mac.yml JkshFX-mac JKSH-FX-mac.tar.gz "JKSH EQ.component/Contents/MacOS/JKSH EQ" version.txt run-mac.txt || FAIL=1
-publish build-windows.yml JkshFX-windows JKSH-FX-windows.zip "JKSH EQ.vst3/Contents/x86_64-win/JKSH EQ.vst3" version-windows.txt run-windows.txt || FAIL=1
+# Windows paused (user, 2026-12-13: "we all use Mac"; workflow disabled on GitHub). Re-enable both when asked.
+# publish build-windows.yml JkshFX-windows JKSH-FX-windows.zip "JKSH EQ.vst3/Contents/x86_64-win/JKSH EQ.vst3" version-windows.txt run-windows.txt || FAIL=1
 exit $FAIL
