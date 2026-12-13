@@ -14,20 +14,31 @@ struct Params {
   bool true_peak = true, auto_release = true;
 };
 
+// modified Bessel function I0 (for the Kaiser window; Apple's C++ library has no std::cyl_bessel_i)
+inline double bessel_i0(double x) {
+  double sum = 1, term = 1;
+  for (int k = 1; k < 50; ++k) {
+    term *= (x / (2 * k)) * (x / (2 * k));
+    sum += term;
+    if (term < sum * 1e-16) break;
+  }
+  return sum;
+}
+
 // 4x interpolation for true-peak detection: 64-tap Kaiser-windowed sinc filters for the 3 in-between points
 // (sharp enough to see peaks of content up to ~21 kHz at 48 kHz)
 class TruePeak {
  public:
   static constexpr int kTaps = 64, kDelay = 32, kPhases = 4;
   TruePeak() {
-    const double beta = 7.0, i0b = std::cyl_bessel_i(0, beta);
+    const double beta = 7.0, i0b = bessel_i0(beta);
     for (int p = 1; p < kPhases; ++p) {
       double sum = 0;
       for (int j = 0; j < kTaps; ++j) {
         const double t = j - (kDelay - 1) - double(p) / kPhases;  // between x[m-kDelay] and the sample after it
         const double sinc = std::abs(t) < 1e-9 ? 1 : std::sin(kPi * t) / (kPi * t);
         const double r = t / kDelay;
-        const double w = std::abs(r) < 1 ? std::cyl_bessel_i(0, beta * std::sqrt(1 - r * r)) / i0b : 0;
+        const double w = std::abs(r) < 1 ? bessel_i0(beta * std::sqrt(1 - r * r)) / i0b : 0;
         c_[p - 1][j] = sinc * w;
         sum += c_[p - 1][j];
       }
