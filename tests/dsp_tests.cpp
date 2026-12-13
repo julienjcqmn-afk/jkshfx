@@ -12,6 +12,7 @@
 #include "../dsp/eq.h"
 #include "../dsp/multiband.h"
 #include "../dsp/deess.h"
+#include "../dsp/gate.h"
 #include "../dsp/eqmatch.h"
 #include "../dsp/limiter.h"
 #include "../dsp/verb.h"
@@ -592,6 +593,76 @@ static void test_deess() {
   }
 }
 
+// ---------- gate / expander / ducker ----------
+static double gate_run(gate::Engine& e, double f, double amp, const std::vector<float>* sc_sig = nullptr) {
+  const int n = int(SR);
+  auto a = sine(f, amp, n), b = a;
+  std::vector<float> s1, s2;
+  if (sc_sig) { s1 = *sc_sig; s2 = *sc_sig; }
+  float* ch[2] = {a.data(), b.data()};
+  e.reset();
+  for (int pos = 0; pos < n; pos += 256) {
+    float* c2[2] = {ch[0] + pos, ch[1] + pos};
+    const float* s3[2] = {sc_sig ? s1.data() + pos : nullptr, sc_sig ? s2.data() + pos : nullptr};
+    e.process(c2, 2, std::min(256, n - pos), sc_sig ? s3 : nullptr, sc_sig ? 2 : 0);
+  }
+  return gain_to_db(rms(a, size_t(n / 2)) / (amp / std::sqrt(2.0)));
+}
+static void test_gate() {
+  std::printf("gate\n");
+  gate::Params p; p.threshold = -40; p.range_db = 40;
+  {
+    gate::Engine e; e.prepare(SR); e.set(p);
+    check(std::abs(gate_run(e, 500, db_to_gain(-20))) < 0.1, "gate: a loud tone passes untouched", gate_run(e, 500, db_to_gain(-20)));
+    check(near(gate_run(e, 500, db_to_gain(-55)), -40, 0.5), "gate: a quiet tone is turned down by the range", gate_run(e, 500, db_to_gain(-55)));
+    // hysteresis: opened by a loud start, a tone 2 dB under the threshold keeps it open (closes only 3 dB under)
+    const int n = int(SR);
+    std::vector<float> a(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) a[size_t(i)] = float((i < 4800 ? db_to_gain(-30) : db_to_gain(-42)) * std::sin(2 * kPi * 500 * i / SR));
+    auto b = a;
+    float* ch[2] = {a.data(), b.data()};
+    e.reset();
+    e.process(ch, 2, n);
+    check(near(gain_to_db(rms(a, size_t(n / 2)) / (db_to_gain(-42) / std::sqrt(2.0))), 0, 0.2), "gate: hysteresis keeps it open just under the threshold");
+  }
+  {  // hold: after the signal drops away, the gate stays open for the hold time, then closes over the release
+    gate::Params q = p; q.hold_ms = 100; q.release_ms = 5;
+    gate::Engine e; e.prepare(SR); e.set(q);
+    const int n = int(SR / 2);
+    std::vector<float> a(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) a[size_t(i)] = float((i < 4800 ? 0.3 : 0.003) * std::sin(2 * kPi * 500 * i / SR));
+    auto b = a, in = a;
+    float* ch[2] = {a.data(), b.data()};
+    e.process(ch, 2, n);
+    const double during = rms(a, 4800 + 1200, 4800 + 3600) / rms(in, 4800 + 1200, 4800 + 3600);
+    const double after = rms(a, 4800 + 9600, 4800 + 14400) / rms(in, 4800 + 9600, 4800 + 14400);
+    check(near(gain_to_db(during), 0, 0.5) && gain_to_db(after) < -30, "gate: open through the hold, closed after it", gain_to_db(after));
+  }
+  {  // expander: 10 dB under the threshold with ratio 2 -> 10 dB quieter
+    gate::Params q = p; q.mode = gate::Expand; q.ratio = 2;
+    gate::Engine e; e.prepare(SR); e.set(q);
+    check(near(gate_run(e, 500, db_to_gain(-50)), -10, 0.7), "expander: ratio 2, 10 dB under -> -10 dB", gate_run(e, 500, db_to_gain(-50)));
+    check(std::abs(gate_run(e, 500, db_to_gain(-20))) < 0.1, "expander: over the threshold untouched");
+  }
+  {  // ducker: a loud sidechain turns the track down by the range; a quiet one doesn't
+    gate::Params q = p; q.mode = gate::Duck; q.threshold = -30; q.range_db = 12;
+    gate::Engine e; e.prepare(SR); e.set(q);
+    const auto loud = sine(100, 0.5, int(SR)), quiet = sine(100, 0.001, int(SR));
+    check(near(gate_run(e, 1000, 0.1, &loud), -12, 0.3), "ducker: loud sidechain -> down 12 dB", gate_run(e, 1000, 0.1, &loud));
+    check(std::abs(gate_run(e, 1000, 0.1, &quiet)) < 0.1, "ducker: quiet sidechain -> untouched");
+  }
+  {  // sidechain high cut: a loud low tone doesn't open the gate when the detector only listens above 1 kHz
+    gate::Params q = p; q.sc_low_hz = 1000;
+    gate::Engine e; e.prepare(SR); e.set(q);
+    check(gate_run(e, 60, db_to_gain(-30)) < -30, "detector low cut: a 60 Hz rumble can't open it", gate_run(e, 60, db_to_gain(-30)));
+  }
+  {
+    gate::Params q = p; q.lookahead_ms = 2;
+    gate::Engine e; e.prepare(SR); e.set(q);
+    check(e.latency() == 96, "lookahead 2 ms = 96 samples", e.latency());
+  }
+}
+
 static void test_comp() {
   std::printf("comp\n");
   for (int style = 0; style < comp::kStyles; ++style) {
@@ -933,7 +1004,7 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"multiband", test_multiband}, {"deess", test_deess}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"multiband", test_multiband}, {"deess", test_deess}, {"gate", test_gate}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
     if ((only.empty() && t.first != std::string("eqcpu")) || only == t.first) t.second();

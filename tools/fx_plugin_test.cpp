@@ -13,6 +13,7 @@
 #include "../plugins/limit/Limit.h"
 #include "../plugins/multi/Multi.h"
 #include "../plugins/deess/DeEss.h"
+#include "../plugins/gate/Gate.h"
 #include "../plugins/verb/Verb.h"
 
 using namespace jksh;
@@ -376,6 +377,32 @@ int main(int argc, char** argv) {
          check(p.getLatencySamples() == 96 && measured_latency(p) == 96, "lookahead 2 ms: 96 samples reported and measured",
                measured_latency(p));
          set_param(p, "lookahead", 1); set_param(p, "threshold", -30);
+       }},
+      {"JKSH Gate", [] { return std::unique_ptr<FxProcessor>(new gte::Processor()); },
+       [sr](FxProcessor& p) {
+         set_param(p, "threshold", -40); set_param(p, "range", 40);
+         auto loud = run(p, sine(48000, 500, 0.1f, sr), 512);
+         const double l = rms_db(loud, 0, 24000, 48000) - jfx::gain_to_db(0.1 / std::sqrt(2.0));
+         check(std::abs(l) < 0.2, "gate: -20 dB tone passes", l);
+         auto quiet = run(p, sine(48000, 500, 0.002f, sr), 512);
+         const double q = rms_db(quiet, 0, 24000, 48000) - jfx::gain_to_db(0.002 / std::sqrt(2.0));
+         check(std::abs(q + 40) < 1, "gate: -54 dB tone turned down 40 dB", q);
+         set_param(p, "mode", 2); set_param(p, "threshold", -30); set_param(p, "range", 12); set_param(p, "sc_ext", 1);
+         { // ducker on the sidechain bus
+           juce::AudioBuffer<float> buf(4, 48000);
+           for (int i = 0; i < 48000; ++i) {
+             const float x = 0.1f * float(std::sin(2 * jfx::kPi * 1000 * i / sr)), s = 0.5f * float(std::sin(2 * jfx::kPi * 100 * i / sr));
+             buf.setSample(0, i, x); buf.setSample(1, i, x); buf.setSample(2, i, s); buf.setSample(3, i, s);
+           }
+           juce::MidiBuffer midi;
+           for (int pos = 0; pos < 48000; pos += 512) {
+             juce::AudioBuffer<float> blk(buf.getArrayOfWritePointers(), 4, pos, std::min(512, 48000 - pos));
+             p.processBlock(blk, midi);
+           }
+           const double d = rms_db(buf, 0, 24000, 48000) - jfx::gain_to_db(0.1 / std::sqrt(2.0));
+           check(std::abs(d + 12) < 1, "ducker: loud sidechain turns the track down 12 dB", d);
+         }
+         set_param(p, "mode", 0); set_param(p, "threshold", -40); set_param(p, "range", 40); set_param(p, "sc_ext", 0);
        }},
       {"JKSH Limit", [] { return std::unique_ptr<FxProcessor>(new lim::Processor()); },
        [sr](FxProcessor& p) {

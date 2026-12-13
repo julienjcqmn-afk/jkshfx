@@ -62,6 +62,7 @@ if(JKSH_PLUGINS)
   jksh_fx(JkshVerb "JKSH Verb" JVb1 verb Verb.cpp Fx Reverb)
   jksh_fx(JkshMulti "JKSH MultiComp" JMc1 multi Multi.cpp Fx Dynamics)
   jksh_fx(JkshDeEss "JKSH DeEss" JDs1 deess DeEss.cpp Fx Dynamics)
+  jksh_fx(JkshGate "JKSH Gate" JGt1 gate Gate.cpp Fx Dynamics)
 
   # runs every plug-in without a host: audio checks, state, layouts, timing, screenshots
   juce_add_console_app(fx_plugin_test PRODUCT_NAME "fx_plugin_test")

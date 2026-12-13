@@ -22,7 +22,7 @@ jobs:
       - name: Build (tests, 6 x AU + VST3)
         run: |
           T="--target dsp_tests --target fx_plugin_test"
-          for p in EQ Comp Limit Drive Echo Verb Multi DeEss; do T="$T --target Jksh${p}_AU --target Jksh${p}_VST3"; done
+          for p in EQ Comp Limit Drive Echo Verb Multi DeEss Gate; do T="$T --target Jksh${p}_AU --target Jksh${p}_VST3"; done
           cmake --build build --config Release $T -- -quiet
 
       - name: Tests (sound engines, then every whole plug-in)
@@ -36,10 +36,10 @@ jobs:
           find build -path "*Release*" \( -name "JKSH *.component" -o -name "JKSH *.vst3" \) -maxdepth 6 -print0 |
             while IFS= read -r -d '' b; do codesign --force --deep -s - "$b"; cp -R "$b" dist/pkg/; done
           ls dist/pkg
-          [ "$(ls -d dist/pkg/*.component | wc -l)" -eq 8 ] && [ "$(ls -d dist/pkg/*.vst3 | wc -l)" -eq 8 ]
+          [ "$(ls -d dist/pkg/*.component | wc -l)" -eq 9 ] && [ "$(ls -d dist/pkg/*.vst3 | wc -l)" -eq 9 ]
           cp -R dist/pkg/*.component ~/Library/Audio/Plug-Ins/Components/
           killall -9 AudioComponentRegistrar 2>/dev/null || true
-          for code in JEq1 JCp1 JLm1 JDr1 JEc1 JVb1 JMc1 JDs1; do auval -v aufx $code Jksh > "auval-$code.txt" 2>&1 || { tail -40 "auval-$code.txt"; exit 1; }; grep "AU VALIDATION SUCCEEDED" "auval-$code.txt"; done
+          for code in JEq1 JCp1 JLm1 JDr1 JEc1 JVb1 JMc1 JDs1 JGt1; do auval -v aufx $code Jksh > "auval-$code.txt" 2>&1 || { tail -40 "auval-$code.txt"; exit 1; }; grep "AU VALIDATION SUCCEEDED" "auval-$code.txt"; done
           cp packaging/INSTALL.txt dist/pkg/
           # tar keeps the executable bits (artifact zips lose them); this is what the install command downloads
           (cd dist/pkg && tar -czf ../JKSH-FX-mac.tar.gz *.component *.vst3 INSTALL.txt)
