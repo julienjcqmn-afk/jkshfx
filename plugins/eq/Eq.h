@@ -26,9 +26,10 @@ struct Tap {
 
 juce::String band_id(int band, const char* what);  // band 0..23 -> "b1_freq" etc.
 
-class Processor : public FxProcessor {
+class Processor : public FxProcessor, private juce::Timer {
  public:
   Processor();
+  ~Processor() override { stopTimer(); }
   void prepareToPlay(double sr, int block) override;
   void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
   juce::AudioProcessorEditor* createEditor() override;
@@ -41,6 +42,7 @@ class Processor : public FxProcessor {
   std::atomic<float> auto_db{0};    // auto gain's correction right now  // each band's dynamic move right now (dB), for the display
 
  private:
+  void timerCallback() override;  // starts linear phase's design thread when it's chosen (message thread)
   jfx::eq::Engine engine_;
   double rate_ = 48000;
   static constexpr size_t kRaw = 14;  // on, type, freq, gain, q, slope, place, dyn, spec, src, range, thr, att, rel

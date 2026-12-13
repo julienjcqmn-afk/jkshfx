@@ -4,6 +4,8 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <chrono>
+#include <thread>
 #include "../dsp/comp.h"
 #include "../dsp/drive.h"
 #include "../dsp/echo.h"
@@ -367,6 +369,99 @@ static void test_eq_match() {
   check(eq::match_bands(fr, flat, 8, SR).bands.empty(), "EQ match: a pure level difference adds no bands");
 }
 
+static void test_eq_linear() {
+  auto make = [](eq::Engine& e, int mode, const std::vector<eq::BandParams>& bands) {
+    e.prepare(SR);
+    for (size_t i = 0; i < bands.size(); ++i) e.set_band(int(i), bands[i]);
+    e.set_phase_mode(mode);
+    e.start_linear();
+    e.settle();
+  };
+  eq::BandParams bell; bell.on = true; bell.type = eq::Bell; bell.freq = 1000; bell.gain = 6; bell.q = 1;
+  {
+    eq::Engine e; make(e, 1, {bell});
+    const int lat = e.latency();
+    check(lat == 256 + 2048, "linear phase (low latency): latency 2304 samples at 48 kHz", lat);
+    check(near(eq_gain_db(e, 1000), 6, 0.2), "linear phase: bell +6 dB on 1 kHz", eq_gain_db(e, 1000));
+    check(near(eq_gain_db(e, 100), 0, 0.2), "linear phase: leaves 100 Hz alone", eq_gain_db(e, 100));
+    // the impulse response is symmetric around the latency: every frequency delayed the same
+    e.reset();
+    const int n = lat * 2 + 4096;
+    std::vector<float> l(static_cast<size_t>(n), 0.0f), r(static_cast<size_t>(n), 0.0f);
+    l[0] = r[0] = 1;
+    float* ch[2] = {l.data(), r.data()};
+    e.process(ch, 2, n);
+    double asym = 0, pk = 0;
+    for (int k = 0; k < 2000; ++k) {
+      asym = std::max(asym, double(std::abs(l[size_t(lat + k)] - l[size_t(lat - k)])));
+      pk = std::max(pk, double(std::abs(l[size_t(lat + k)])));
+    }
+    check(asym < 1e-5 * pk + 1e-7 && std::abs(l[size_t(lat)]) == float(pk), "linear phase: impulse response symmetric around the latency", asym);
+  }
+  {
+    eq::Engine e; make(e, 2, {bell});
+    check(e.latency() == 256 + 8192, "linear phase (high quality): latency 8448 samples", e.latency());
+    eq::BandParams lc; lc.on = true; lc.type = eq::LowCut; lc.freq = 60; lc.slope = 3; lc.q = 0.7071;
+    eq::Engine e2; make(e2, 2, {lc});
+    check(near(eq_gain_db(e2, 60), -3, 0.6) && eq_gain_db(e2, 30) < -20, "linear phase HQ: 24 dB/oct low cut at 60 Hz holds", eq_gain_db(e2, 30));
+  }
+  {  // mid/side in linear phase
+    eq::BandParams side = bell; side.place = eq::Side;
+    eq::Engine e; make(e, 1, {side});
+    check(near(eq_gain_db(e, 1000), 0, 0.1) && near(eq_gain_db(e, 1000, 2, true), 6, 0.2), "linear phase: side band boosts only the sides");
+  }
+  {  // a dynamic band still works in linear phase (its move on top of the FIR)
+    eq::BandParams d = bell; d.gain = 0; d.dyn = true; d.range = -9; d.thr = -30; d.att = 5; d.rel = 80;
+    eq::Engine e; make(e, 1, {d});
+    const double g = run_eq_tone(e, 1000, db_to_gain(-10), nullptr);
+    check(near(g, -9, 1.0), "linear phase + dynamic band: loud tone cut by the range", g);
+  }
+  {  // switching while playing: fades out, switches, comes back; latency follows
+    eq::Engine e; make(e, 0, {bell});
+    check(e.latency() == 0, "zero latency mode: no latency", e.latency());
+    e.set_phase_mode(1);
+    e.start_linear();
+    Rng rng(5);
+    std::vector<float> l(512), r(512);
+    bool ok = true;
+    for (int k = 0; k < 400 && e.phase_mode() == 0; ++k) {
+      for (size_t i = 0; i < 512; ++i) l[i] = r[i] = 0.3f * rng.next();
+      float* ch[2] = {l.data(), r.data()};
+      e.process(ch, 2, 512);
+      ok &= finite(l);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));  // the design thread works meanwhile
+    }
+    check(ok && e.phase_mode() == 1 && e.latency() == 2304, "switching to linear phase while playing", e.latency());
+  }
+}
+
+// worst case: 24 dynamic + spectral bands, linear phase HQ, sidechain (run with: dsp_tests eqcpu)
+static void test_eq_cpu() {
+  for (int mode = 0; mode <= 2; ++mode) {
+    eq::Engine e;
+    e.prepare(SR);
+    for (int i = 0; i < 24; ++i) {
+      eq::BandParams b; b.on = true; b.type = i % 3 == 0 ? eq::LowShelf : eq::Bell; b.freq = 40 * std::pow(1.3, i); b.gain = 3; b.q = 1.5;
+      b.dyn = true; b.spec = (i % 2 == 0); b.range = -6; b.thr = -40; b.sidechain = (i % 4 == 0);
+      e.set_band(i, b);
+    }
+    e.set_phase_mode(mode); e.start_linear(); e.settle();
+    Rng rng(3);
+    const int n = int(SR * 10);
+    std::vector<float> l(512), r(512), sl(512), sr2(512);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int pos = 0; pos < n; pos += 512) {
+      for (size_t i = 0; i < 512; ++i) { l[i] = 0.3f * rng.next(); r[i] = 0.3f * rng.next(); sl[i] = sr2[i] = 0.2f * rng.next(); }
+      float* ch[2] = {l.data(), r.data()};
+      const float* sc[2] = {sl.data(), sr2.data()};
+      e.process(ch, 2, 512, sc, 2);
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("  EQ worst case, phase mode %d: %.2f %% of one core (10 s of stereo audio in %.3f s)\n", mode, 100 * secs / 10, secs);
+    check(secs < 10 * 0.25, "EQ worst case stays under a quarter of one core", 100 * secs / 10);
+  }
+}
+
 static void test_comp() {
   std::printf("comp\n");
   for (int style = 0; style < comp::kStyles; ++style) {
@@ -708,10 +803,10 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"eqextra", test_eq_extras}, {"eqmatch", test_eq_match}, {"eqlinear", test_eq_linear}, {"eqcpu", test_eq_cpu}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
-    if (only.empty() || only == t.first) t.second();
+    if ((only.empty() && t.first != std::string("eqcpu")) || only == t.first) t.second();
   std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
   return failures ? 1 : 0;
 }

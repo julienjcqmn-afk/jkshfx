@@ -289,6 +289,18 @@ int main(int argc, char** argv) {
          run(p, sine(4800, 1000, 0.1f, sr), 512);
          check(p.getLatencySamples() == 0, "spectral off: no latency", p.getLatencySamples());
          check(p.getBusCount(true) == 2, "offers a sidechain input");
+         {  // linear phase through the plug-in: reported latency = measured, bell still +6 dB
+           set_param(p, "b1_on", 1); set_param(p, "b1_gain", 6); set_param(p, "b1_dyn", 0); set_param(p, "b1_spec", 0);
+           set_param(p, "phase", 1);
+           p.prepareToPlay(sr, 512);
+           const int lat = measured_latency(p);
+           check(p.getLatencySamples() == 2304 && std::abs(lat - 2304) <= 1, "linear phase: reported latency = measured (2304)", lat);
+           auto lo = run(p, sine(48000, 1000, 0.1f, sr), 512);
+           const double gl = rms_db(lo, 0, 24000, 48000) - jfx::gain_to_db(0.1 / std::sqrt(2.0));
+           check(std::abs(gl - 6) < 0.25, "linear phase: bell +6 dB on 1 kHz", gl);
+           set_param(p, "phase", 0); set_param(p, "b1_gain", 0);
+           p.prepareToPlay(sr, 512);
+         }
          {  // EQ match plumbing: with the sidechain connected and Match listening, the reference reaches its spectrum tap
            auto& eqp = dynamic_cast<eqp::Processor&>(p);
            juce::AudioProcessor::BusesLayout l = p.getBusesLayout();

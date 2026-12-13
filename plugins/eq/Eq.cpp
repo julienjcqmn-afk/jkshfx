@@ -43,6 +43,7 @@ static Layout layout() {
   add_float(l, "scale", "Gain scale", {0, 200, 100}, 100, "%", 0);
   add_bool(l, "autogain", "Auto gain", false);
   add_bool(l, "piano", "Piano keys", false);
+  add_choice(l, "phase", "Phase", {"Zero latency", "Linear phase", "Linear phase HQ"}, 0);
   add_choice(l, "analyzer", "Analyzer", {"Off", "After", "Before + after"}, 1);
   add_choice(l, "range", "Range", {"6 dB", "12 dB", "24 dB", "30 dB"}, 1);
   return l;
@@ -53,6 +54,11 @@ Processor::Processor() : FxProcessor({"JKSH EQ", false, true}, layout()) {
   for (int b = 0; b < eq::kBands; ++b)
     for (size_t k = 0; k < kRaw; ++k) raw_[size_t(b)][k] = apvts.getRawParameterValue(band_id(b, names[k]));
   scale_ = apvts.getRawParameterValue("scale");
+  startTimer(200);
+}
+
+void Processor::timerCallback() {
+  if (index("phase") > 0) engine_.start_linear();
 }
 
 // read straight from the parameters (no lookups by name: this runs on the audio thread every block)
@@ -82,6 +88,8 @@ void Processor::prepareToPlay(double sr, int) {
   engine_.prepare(sr);
   for (int b = 0; b < eq::kBands; ++b) engine_.set_band(b, band(b));
   engine_.set_output_db(value("output"));
+  engine_.set_phase_mode(index("phase"));
+  if (index("phase") > 0) engine_.start_linear();
   engine_.settle();
   setLatencySamples(engine_.latency());
 }
@@ -97,6 +105,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
   for (int b = 0; b < eq::kBands; ++b) engine_.set_band(b, band(b));
   engine_.set_output_db(value("output"));
   engine_.set_auto_gain(on("autogain"));
+  engine_.set_phase_mode(index("phase"));
   engine_.set_listen(listen.load(std::memory_order_relaxed));
   const float* side[2] = {nullptr, nullptr};
   int sch = 0;
@@ -609,6 +618,7 @@ class Editor : public FxEditor {
         piano_(toggle("piano", "Piano")),
         analyzer_(choice("analyzer", "Analyzer")),
         range_(choice("range", "Range")),
+        phase_(choice("phase", "Phase")),
         out_l_(meter()), out_r_(meter()) {
     add(display_);
     listen_.setClickingTogglesState(false);
@@ -677,6 +687,8 @@ class Editor : public FxEditor {
     piano_.setBounds(t);
     g.removeFromTop(8);
     row(g.removeFromTop(48), {&analyzer_, &range_});
+    g.removeFromTop(6);
+    phase_.setBounds(g.removeFromTop(48).reduced(3, 0));
   }
   void paint_content(juce::Graphics& g) override {
 
@@ -760,7 +772,7 @@ class Editor : public FxEditor {
   Toggle &autogain_, &piano_;
   juce::TextButton listen_{"Listen"};
   juce::Label tips_;
-  Choice &analyzer_, &range_;
+  Choice &analyzer_, &range_, &phase_;
   MeterBar &out_l_, &out_r_;
   juce::Label hint_;
   std::unique_ptr<Toggle> band_on_, band_dyn_, band_spec_;

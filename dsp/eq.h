@@ -91,6 +91,10 @@ inline std::complex<double> band_response(const BandParams& b, double f, double 
   return bf.response(f, sr);
 }
 
+}  // namespace jfx::eq
+#include "linphase.h"
+namespace jfx::eq {
+
 class Engine {
  public:
   void prepare(double sr) {
@@ -114,15 +118,34 @@ class Engine {
       b.env = 0; b.dyn_db = 0;
     }
     stage_.reset();
+    if (lin_.started()) lin_.reset();
   }
   // call after prepare() and the first set_band()s: a spectral band that is already on starts in the spectral path
   // right away (at playback start the host compensates the latency, so no switch-over fade is wanted)
   void settle() {
     if (any_spec()) { stage_.reset(); stage_on_ = true; sel_ = 1; warm_ = 0; }
     else { stage_on_ = false; sel_ = 0; warm_ = 0; }
+    // linear phase that is already chosen starts right away, with filters for the current curve
+    if (want_mode_ > 0 && lin_.started()) {
+      lin_.reset();
+      wanted_bands(req_);
+      lin_.design_now(req_, lin::taps_for(sr_, want_mode_));
+      req_taps_ = lin::taps_for(sr_, want_mode_);
+      eff_mode_ = want_mode_;
+    } else {
+      eff_mode_ = 0;
+    }
+    switching_ = false; mfade_ = 1;
   }
+  // phase mode: 0 zero latency (analog-matched filters), 1 linear phase (low latency), 2 linear phase (high quality)
+  void set_phase_mode(int m) { want_mode_ = std::clamp(m, 0, 2); }
+  int phase_mode() const { return eff_mode_; }
+  // starts linear phase's design thread (allocates: call from prepare or the message thread, never from process)
+  void start_linear() { if (!lin_.started() || lin_.rate() != sr_) lin_.start(sr_); }
   // latency the host should compensate: one spectral frame while any band is spectral
-  int latency() const { return any_spec() ? stage_.latency() : 0; }
+  int latency() const {
+    return (eff_mode_ > 0 ? lin_.latency(lin::taps_for(sr_, eff_mode_)) : 0) + (any_spec() ? stage_.latency() : 0);
+  }
   // how far a band is moved by its dynamics right now (dB; for the display)
   double moved_db(int i) const {
     const Band& b = bands_[size_t(i)];
@@ -140,6 +163,16 @@ class Engine {
   // channels: 1 or 2; processes in place; sc: the sidechain (null when there is none)
   void process(float* const* ch, int nch, int n, const float* const* sc = nullptr, int nsc = 0) {
     if (!started_) { out_.reset(out_.target); started_ = true; }
+    phase_switch_check();
+    if (eff_mode_ > 0) {  // linear phase: the static curve as one FIR; below, only the dynamic moves remain as filters
+      const int taps = lin::taps_for(sr_, eff_mode_);
+      BandParams now[kBands];
+      wanted_bands(now);
+      bool changed = taps != req_taps_;
+      for (int i = 0; i < kBands && !changed; ++i) changed = !(now[i] == req_[i]);
+      if (changed) { std::copy(now, now + kBands, req_); req_taps_ = taps; lin_.request(req_, taps); }
+      lin_.process(ch[0], nch > 1 ? ch[1] : nullptr, n);
+    }
     for (int pos = 0; pos < n; pos += kStep) {
       const int m = std::min(kStep, n - pos);
       update();
@@ -148,10 +181,12 @@ class Engine {
         float* L = ch[0] + pos;
         float* R = nch > 1 ? ch[1] + pos : nullptr;
         const int place = b.cur.place;
-        if (b.want.dyn && can_dyn(b.cur.type) && !(b.want.spec && can_spec(b.cur.type)))
+        const bool dyn_iir = b.want.dyn && can_dyn(b.cur.type) && !(b.want.spec && can_spec(b.cur.type));
+        if (dyn_iir)
           detect(b, L, R, sc && nsc > 0 ? sc[0] + pos : nullptr, sc && nsc > 1 ? sc[1] + pos : nullptr, m);
         else
           b.dyn_db = 0;
+        if (eff_mode_ > 0 && !dyn_iir) continue;  // linear phase: the FIR already did this band
         for (int i = 0; i < m; ++i) {
           const double w = b.mix.next();
           if (!R) {  // mono: everything but side applies to the one channel
@@ -184,6 +219,7 @@ class Engine {
       for (int i = 0; i < n; ++i) ch[c][i] *= float(o.next());
       if (c == nch - 1) out_ = o;
     }
+    phase_switch_fade(ch, nch, n);
   }
 
  private:
@@ -247,6 +283,37 @@ class Engine {
     }
     auto_db_ = std::clamp(-0.5 * gain_to_db(sum_lin / kP), -24.0, 24.0);
     out_.set(db_to_gain(user_out_db_ + auto_db_));
+  }
+
+  // switching phase mode while playing: fade out (5 ms), switch, fade back in (the delay changes in between)
+  void phase_switch_check() {
+    if (want_mode_ == eff_mode_ || switching_) return;
+    if (want_mode_ > 0) {
+      if (!lin_.started()) return;  // the design thread is being started (message thread)
+      const int taps = lin::taps_for(sr_, want_mode_);
+      if (!lin_.has(taps)) {
+        if (req_taps_ != taps) { wanted_bands(req_); req_taps_ = taps; lin_.request(req_, taps); }
+        return;  // wait for the filters
+      }
+    }
+    switching_ = true;
+  }
+  void phase_switch_fade(float* const* ch, int nch, int n) {
+    if (!switching_ && mfade_ >= 1) return;
+    const double step = 1.0 / (0.005 * sr_);
+    for (int i = 0; i < n; ++i) {
+      mfade_ = switching_ ? std::max(0.0, mfade_ - step) : std::min(1.0, mfade_ + step);
+      for (int c = 0; c < nch; ++c) ch[c][i] *= float(mfade_);
+    }
+    if (switching_ && mfade_ <= 0) {
+      eff_mode_ = want_mode_;
+      switching_ = false;
+      if (eff_mode_ > 0) lin_.reset();
+      for (auto& b : bands_) { b.filt.reset(); b.designed_dyn = 1e9; }  // redesign for the new mode
+    }
+  }
+  void wanted_bands(BandParams* out) const {
+    for (int i = 0; i < kBands; ++i) out[i] = bands_[size_t(i)].want;
   }
 
   bool any_spec() const {
@@ -361,7 +428,8 @@ class Engine {
       if (moving) { b.cur.freq = std::exp(b.lfreq.next()); b.cur.gain = b.gain.next(); b.cur.q = std::exp(b.lq.next()); }
       const double dyn = can_dyn(b.cur.type) ? b.dyn_db : 0;
       if (shape || moving || std::abs(dyn - b.designed_dyn) > 0.01) {
-        b.filt.design(b.cur.type, b.cur.freq, b.cur.gain + dyn, b.cur.q, b.cur.slope, sr_, &grid_);
+        // linear phase: the band's filter only carries its dynamic move (the FIR has the static curve)
+        b.filt.design(b.cur.type, b.cur.freq, eff_mode_ > 0 ? dyn : b.cur.gain + dyn, b.cur.q, b.cur.slope, sr_, &grid_);
         b.designed_dyn = dyn;
       }
     }
@@ -375,6 +443,11 @@ class Engine {
   int since_auto_ = 0, listen_ = -1, listening_ = -1;
   Svf lf_[2];
   FitGrid grid_;
+  lin::Stage lin_;
+  int want_mode_ = 0, eff_mode_ = 0, req_taps_ = 0;
+  bool switching_ = false;
+  double mfade_ = 1;
+  BandParams req_[kBands];
   BandFilter auto_bf_[kBands];
   spec::Stage stage_;
   bool stage_on_ = false;
