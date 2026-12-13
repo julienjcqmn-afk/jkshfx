@@ -198,6 +198,106 @@ static void test_eq_analog() {
   check(near(got, 9, 0.3), "bell +9 dB at 15 kHz (44.1 kHz) really gives +9 dB", got);
 }
 
+// dynamic and spectral bands
+static double run_eq_tone(eq::Engine& e, double f, double amp, const std::vector<float>* sc_sig, double extra_f = 0,
+                          double extra_amp = 0, double* extra_out = nullptr) {
+  const int n = int(SR * 2);
+  std::vector<float> l(static_cast<size_t>(n)), r(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i)
+    l[size_t(i)] = r[size_t(i)] = float(amp * std::sin(2 * kPi * f * i / SR) + extra_amp * std::sin(2 * kPi * extra_f * i / SR));
+  std::vector<float> sl, sr2;
+  if (sc_sig) { sl = *sc_sig; sr2 = *sc_sig; }
+  float* ch[2] = {l.data(), r.data()};
+  const float* sc[2] = {sc_sig ? sl.data() : nullptr, sc_sig ? sr2.data() : nullptr};
+  for (int pos = 0; pos < n; pos += 512) {
+    float* c2[2] = {ch[0] + pos, ch[1] + pos};
+    const float* s2[2] = {sc_sig ? sc[0] + pos : nullptr, sc_sig ? sc[1] + pos : nullptr};
+    e.process(c2, 2, std::min(512, n - pos), sc_sig ? s2 : nullptr, sc_sig ? 2 : 0);
+  }
+  if (extra_out) *extra_out = gain_to_db(tone_amp(l, extra_f, size_t(SR), size_t(SR / 2)) / extra_amp);
+  return gain_to_db(tone_amp(l, f, size_t(SR), size_t(SR / 2)) / amp);
+}
+
+static void test_eq_dynamic() {
+  auto band = [](double f, double range, double thr) {
+    eq::BandParams b; b.on = true; b.type = eq::Bell; b.freq = f; b.gain = 0; b.q = 1;
+    b.dyn = true; b.range = range; b.thr = thr; b.att = 5; b.rel = 80;
+    return b;
+  };
+  {
+    eq::Engine e; e.prepare(SR); e.set_band(0, band(1000, -9, -30));
+    const double g = run_eq_tone(e, 1000, db_to_gain(-10), nullptr);
+    check(near(g, -9, 1.0), "dynamic bell: a loud tone in the band is cut by the range (-9 dB)", g);
+  }
+  {
+    eq::Engine e; e.prepare(SR); e.set_band(0, band(1000, -9, -30));
+    const double g = run_eq_tone(e, 1000, db_to_gain(-50), nullptr);
+    check(near(g, 0, 0.2), "dynamic bell: a quiet tone (below the threshold) is left alone", g);
+  }
+  {
+    eq::Engine e; e.prepare(SR); e.set_band(0, band(1000, -9, -30));
+    const double g = run_eq_tone(e, 1000, db_to_gain(-24), nullptr);
+    check(g < -1 && g > -6, "dynamic bell: 6 dB over the threshold moves part of the way", g);
+  }
+  {
+    eq::Engine e; e.prepare(SR); e.set_band(0, band(1000, -9, -30));
+    run_eq_tone(e, 6000, db_to_gain(-6), nullptr);
+    check(std::abs(e.moved_db(0)) < 1.5, "dynamic bell at 1 kHz hardly reacts to a loud 6 kHz tone", e.moved_db(0));
+  }
+  {
+    eq::Engine e; e.prepare(SR); e.set_band(0, band(1000, 6, -30));
+    const double g = run_eq_tone(e, 1000, db_to_gain(-10), nullptr);
+    check(near(g, 6, 1.0), "positive range: boosts when loud", g);
+  }
+  {  // sidechain: a loud tone on the sidechain ducks a quiet tone in the track
+    eq::Engine e; e.prepare(SR);
+    auto b = band(1000, -9, -30); b.sidechain = true;
+    e.set_band(0, b);
+    const auto sc = sine(1000, db_to_gain(-6), int(SR * 2));
+    const double g = run_eq_tone(e, 1000, db_to_gain(-40), &sc);
+    check(near(g, -9, 1.0), "sidechain band: the sidechain's level moves the band", g);
+    eq::Engine e2; e2.prepare(SR); e2.set_band(0, b);
+    const double g2 = run_eq_tone(e2, 1000, db_to_gain(-6), nullptr);
+    check(near(g2, 0, 0.2), "sidechain band without a sidechain connected rests", g2);
+  }
+  {  // spectral: the loud slice is cut, a quiet slice in the same band is not
+    eq::Engine e; e.prepare(SR);
+    auto b = band(2000, -12, -40); b.spec = true; b.q = 0.7;
+    e.set_band(0, b);
+    check(e.latency() == 1024, "spectral band: latency is one frame (1024 samples at 48 kHz)", e.latency());
+    double quiet = 0;
+    const double loud = run_eq_tone(e, 2000, db_to_gain(-10), nullptr, 1500, db_to_gain(-55), &quiet);
+    check(near(loud, -12, 1.5), "spectral band: the loud 2 kHz tone is cut by the range", loud);
+    check(std::abs(quiet) < 1.5, "spectral band: a quiet 1.5 kHz tone in the same band stays (the plain dynamic band would cut it too)", quiet);
+    eq::Engine p; p.prepare(SR);
+    auto b2 = b; b2.spec = false;
+    p.set_band(0, b2);
+    double quiet2 = 0;
+    run_eq_tone(p, 2000, db_to_gain(-10), nullptr, 1500, db_to_gain(-55), &quiet2);
+    std::printf("    (plain dynamic band cuts the quiet tone by %.1f dB)\n", quiet2);
+  }
+  {  // spectral band with nothing over the threshold: the sound comes out unchanged, one frame later
+    eq::Engine e; e.prepare(SR);
+    auto b = band(3000, -12, 0); b.spec = true;
+    e.set_band(0, b);
+    const int n = int(SR);
+    Rng rng(7);
+    std::vector<float> in(static_cast<size_t>(n)), l, r;
+    for (auto& v : in) v = 0.25f * rng.next();
+    l = in; r = in;
+    // let it fill up and crossfade in first
+    std::vector<float> pre(static_cast<size_t>(8192), 0.0f), pre2 = pre;
+    float* pc[2] = {pre.data(), pre2.data()};
+    e.process(pc, 2, 8192);
+    float* ch[2] = {l.data(), r.data()};
+    e.process(ch, 2, n);
+    const int lat = e.latency();
+    double err = 0;
+    for (int i = lat + 2048; i < n; ++i) err = std::max(err, double(std::abs(l[size_t(i)] - in[size_t(i - lat)])));
+    check(gain_to_db(err) < -80, "spectral band at rest: output = input delayed by the latency (difference below -80 dB)", gain_to_db(err));
+  }
+}
+
 static void test_comp() {
   std::printf("comp\n");
   for (int style = 0; style < comp::kStyles; ++style) {
@@ -539,7 +639,7 @@ static void test_verb() {
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   const std::pair<const char*, std::function<void()>> tests[] = {
-      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
+      {"eq", test_eq}, {"eqanalog", test_eq_analog}, {"eqdyn", test_eq_dynamic}, {"comp", test_comp}, {"limiter", test_limiter}, {"loudness", test_loudness},
       {"drive", test_drive}, {"echo", test_echo}, {"verb", test_verb}};
   for (const auto& t : tests)
     if (only.empty() || only == t.first) t.second();

@@ -1,7 +1,10 @@
 // JKSH EQ engine: up to 24 bands, each a bell, shelf, cut, notch, band pass or tilt, on stereo / left / right /
 // mid / side. Changes glide (no clicks); a band turned on or off fades in 10 ms.
+// Dynamic bands (bell, shelves, tilt) move their gain with the level in the band (or in the sidechain), up to
+// their range. In spectral mode (bell and shelves) that movement happens per frequency slice instead (spectral.h).
 #pragma once
 #include "util.h"
+#include "spectral.h"
 
 namespace jfx::eq {
 
@@ -17,11 +20,17 @@ struct BandParams {
   double freq = 1000, gain = 0, q = 0.7071;
   int slope = 1;  // index in kSlopes
   int place = Stereo;
+  // dynamics
+  bool dyn = false, spec = false, sidechain = false;
+  double range = -6, thr = -30, att = 10, rel = 100;  // dB, dB, ms, ms
   bool operator==(const BandParams& o) const {
     return on == o.on && type == o.type && freq == o.freq && gain == o.gain && q == o.q && slope == o.slope &&
            place == o.place;
   }
 };
+
+inline bool can_dyn(int type) { return type == Bell || type == LowShelf || type == HighShelf || type == Tilt; }
+inline bool can_spec(int type) { return type == Bell || type == LowShelf || type == HighShelf; }
 
 // the filters of one band (a steep cut is several sections)
 struct BandFilter {
@@ -89,18 +98,33 @@ class Engine {
       b.mix.setup(10, sr);
       b.ready = false;
     }
+    stage_.prepare(sr);
+    stage_on_ = false; sel_ = 0; warm_ = 0;
     out_.setup(20, sr);
     if (!started_) out_.reset(out_.target ? out_.target : 1.0);
     reset();
   }
   void reset() {
-    for (auto& b : bands_) b.filt.reset();
+    for (auto& b : bands_) {
+      b.filt.reset();
+      b.det.reset(); b.det_sc.reset(); b.det2.reset(); b.det_sc2.reset();
+      b.env = 0; b.dyn_db = 0;
+    }
+    stage_.reset();
+  }
+  // latency the host should compensate: one spectral frame while any band is spectral
+  int latency() const { return any_spec() ? stage_.latency() : 0; }
+  // how far a band is moved by its dynamics right now (dB; for the display)
+  double moved_db(int i) const {
+    const Band& b = bands_[size_t(i)];
+    if (!b.want.on || !b.want.dyn) return 0;
+    return b.want.spec && can_spec(b.want.type) ? stage_.moved_db(i) : b.dyn_db;
   }
   void set_band(int i, const BandParams& p) { bands_[i].want = p; }
   void set_output_db(double db) { out_.set(db_to_gain(db)); }
 
-  // channels: 1 or 2; processes in place
-  void process(float* const* ch, int nch, int n) {
+  // channels: 1 or 2; processes in place; sc: the sidechain (null when there is none)
+  void process(float* const* ch, int nch, int n, const float* const* sc = nullptr, int nsc = 0) {
     if (!started_) { out_.reset(out_.target); started_ = true; }
     for (int pos = 0; pos < n; pos += kStep) {
       const int m = std::min(kStep, n - pos);
@@ -110,6 +134,10 @@ class Engine {
         float* L = ch[0] + pos;
         float* R = nch > 1 ? ch[1] + pos : nullptr;
         const int place = b.cur.place;
+        if (b.want.dyn && can_dyn(b.cur.type) && !(b.want.spec && can_spec(b.cur.type)))
+          detect(b, L, R, sc && nsc > 0 ? sc[0] + pos : nullptr, sc && nsc > 1 ? sc[1] + pos : nullptr, m);
+        else
+          b.dyn_db = 0;
         for (int i = 0; i < m; ++i) {
           const double w = b.mix.next();
           if (!R) {  // mono: everything but side applies to the one channel
@@ -138,6 +166,7 @@ class Engine {
         if (c == nch - 1) out_ = o;
       }
     }
+    spectral(ch, nch, n, sc, nsc);
   }
 
  private:
@@ -147,8 +176,93 @@ class Engine {
     BandFilter filt;
     Smoothed lfreq, gain, lq, mix;
     bool ready = false;
+    // dynamics: a detector filter at the band (own signal and sidechain), the level, the current move
+    Svf det, det_sc, det2, det_sc2;  // band-pass detection runs through two sections (steeper: hears its own band)
+    double env = 0, dyn_db = 0, designed_dyn = 0;
     bool active() const { return mix.value > 1e-6 || mix.target > 0; }
   };
+
+  bool any_spec() const {
+    for (const auto& b : bands_)
+      if (b.want.on && b.want.dyn && b.want.spec && can_spec(b.want.type)) return true;
+    return false;
+  }
+
+  // the level in the band over this chunk -> how far the band moves (used from the next chunk on)
+  void detect(Band& b, const float* L, const float* R, const float* sL, const float* sR, int m) {
+    const BandParams& w = b.want;
+    if (w.sidechain && !sL) { b.dyn_db = 0; b.env = 0; return; }  // no sidechain connected: the band rests
+    const Svf::Type dt = b.cur.type == LowShelf ? Svf::LowPass : (b.cur.type == HighShelf || b.cur.type == Tilt) ? Svf::HighPass : Svf::BandPass;
+    const double q = std::clamp(b.cur.q, 0.3, 10.0);
+    Svf& d1 = w.sidechain ? b.det_sc : b.det;
+    Svf& d2 = w.sidechain ? b.det_sc2 : b.det2;
+    d1.set(dt, b.cur.freq, dt == Svf::BandPass ? q : 0.7071, 0, sr_);
+    d2.set(dt, b.cur.freq, dt == Svf::BandPass ? q : 0.7071, 0, sr_);
+    const bool two = dt == Svf::BandPass;
+    struct D {
+      Svf &a, &b; bool two;
+      float tick(float x, int c) { const float y = a.tick(x, c); return two ? b.tick(y, c) : y; }
+    } d{d1, d2, two};
+    const double ac = smooth_coef(std::max(w.att, 0.05), sr_), rc = smooth_coef(std::max(w.rel, 1.0), sr_);
+    const int place = b.cur.place;
+    double env = b.env;
+    for (int i = 0; i < m; ++i) {
+      double lv;
+      if (w.sidechain) {
+        lv = std::abs(d.tick(sR ? 0.5f * (sL[i] + sR[i]) : sL[i], 0));
+      } else if (!R) {
+        lv = std::abs(d.tick(L[i], 0));
+      } else {
+        switch (place) {
+          case Left: lv = std::abs(d.tick(L[i], 0)); break;
+          case Right: lv = std::abs(d.tick(R[i], 0)); break;
+          case Mid: lv = std::abs(d.tick(0.5f * (L[i] + R[i]), 0)); break;
+          case Side: lv = std::abs(d.tick(0.5f * (L[i] - R[i]), 0)); break;
+          default: lv = std::max(std::abs(d.tick(L[i], 0)), std::abs(d.tick(R[i], 1)));  // linked
+        }
+      }
+      env = lv + (env - lv) * (lv > env ? ac : rc);
+    }
+    b.env = env < 1e-12 ? 0 : env;
+    b.dyn_db = spec::dyn_move(gain_to_db(b.env), w.thr, w.range);
+  }
+
+  // the spectral stage: runs while any band is spectral; switching it on or off crossfades (5 ms) after it has
+  // filled up, so there's no gap
+  void spectral(float* const* ch, int nch, int n, const float* const* sc, int nsc) {
+    const bool want = any_spec();
+    for (int i = 0; i < eq::kBands; ++i) {
+      const Band& b = bands_[size_t(i)];
+      spec::BandSpec s;
+      s.on = want && b.want.on && b.want.dyn && b.want.spec && can_spec(b.cur.type) && b.active();
+      s.shape = b.cur.type == LowShelf ? spec::LowShelf : b.cur.type == HighShelf ? spec::HighShelf : spec::Bell;
+      s.place = b.cur.place; s.sidechain = b.want.sidechain;
+      s.freq = b.cur.freq; s.q = b.cur.q; s.thr = b.want.thr; s.range = b.want.range;
+      s.att_ms = b.want.att; s.rel_ms = b.want.rel;
+      stage_.set_band(i, s);
+    }
+    if (want && !stage_on_) { stage_.reset(); stage_on_ = true; warm_ = stage_.latency(); }
+    if (!stage_on_) return;
+    const double step = 1.0 / (0.005 * sr_);
+    float dl[256], dr[256];
+    for (int pos = 0; pos < n; pos += 256) {
+      const int m = std::min(256, n - pos);
+      float* L = ch[0] + pos;
+      float* R = nch > 1 ? ch[1] + pos : nullptr;
+      std::copy(L, L + m, dl);
+      if (R) std::copy(R, R + m, dr);
+      stage_.process(L, R, sc && nsc > 0 ? sc[0] + pos : nullptr, sc && nsc > 1 ? sc[1] + pos : nullptr, m);
+      for (int i = 0; i < m; ++i) {
+        if (warm_ > 0) --warm_;
+        else sel_ = want ? std::min(1.0, sel_ + step) : std::max(0.0, sel_ - step);
+        if (sel_ < 1) {
+          L[i] = float(sel_ * L[i] + (1 - sel_) * dl[i]);
+          if (R) R[i] = float(sel_ * R[i] + (1 - sel_) * dr[i]);
+        }
+      }
+    }
+    if (!want && sel_ <= 0) stage_on_ = false;
+  }
   void update() {
     for (auto& b : bands_) {
       const BandParams& w = b.want;
@@ -157,6 +271,7 @@ class Engine {
         b.mix.reset(w.on ? 1 : 0);
         b.cur = w;
         b.filt.design(w.type, w.freq, w.gain, w.q, w.slope, sr_);
+        b.designed_dyn = 0;
         b.ready = true;
         continue;
       }
@@ -166,6 +281,7 @@ class Engine {
           b.lfreq.reset(std::log(w.freq)); b.gain.reset(w.gain); b.lq.reset(std::log(w.q));
           b.cur = w; b.filt.reset();
           b.filt.design(w.type, w.freq, w.gain, w.q, w.slope, sr_);
+          b.dyn_db = b.designed_dyn = 0; b.env = 0;
         }
         continue;
       }
@@ -173,9 +289,12 @@ class Engine {
       if (w.place != b.cur.place) b.filt.reset();
       b.cur.type = w.type; b.cur.slope = w.slope; b.cur.place = w.place; b.cur.on = w.on;
       b.lfreq.set(std::log(w.freq)); b.gain.set(w.gain); b.lq.set(std::log(w.q));
-      if (shape || !b.lfreq.settled() || !b.gain.settled() || !b.lq.settled()) {
-        b.cur.freq = std::exp(b.lfreq.next()); b.cur.gain = b.gain.next(); b.cur.q = std::exp(b.lq.next());
-        b.filt.design(b.cur.type, b.cur.freq, b.cur.gain, b.cur.q, b.cur.slope, sr_);
+      const bool moving = !b.lfreq.settled() || !b.gain.settled() || !b.lq.settled();
+      if (moving) { b.cur.freq = std::exp(b.lfreq.next()); b.cur.gain = b.gain.next(); b.cur.q = std::exp(b.lq.next()); }
+      const double dyn = can_dyn(b.cur.type) ? b.dyn_db : 0;
+      if (shape || moving || std::abs(dyn - b.designed_dyn) > 0.01) {
+        b.filt.design(b.cur.type, b.cur.freq, b.cur.gain + dyn, b.cur.q, b.cur.slope, sr_);
+        b.designed_dyn = dyn;
       }
     }
   }
@@ -183,6 +302,10 @@ class Engine {
   bool started_ = false;
   Band bands_[kBands];
   Smoothed out_{1, 1, 0};
+  spec::Stage stage_;
+  bool stage_on_ = false;
+  double sel_ = 0;  // 0 = straight output, 1 = through the spectral stage
+  int warm_ = 0;
 };
 
 }  // namespace jfx::eq
