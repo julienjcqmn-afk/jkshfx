@@ -40,9 +40,9 @@ jobs:
           cp -R dist/pkg/*.component ~/Library/Audio/Plug-Ins/Components/
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           for code in JEq1 JCp1 JLm1 JDr1 JEc1 JVb1 JMc1 JDs1 JGt1 JMd1 JFl1; do auval -v aufx $code Jksh > "auval-$code.txt" 2>&1 || { tail -40 "auval-$code.txt"; exit 1; }; grep "AU VALIDATION SUCCEEDED" "auval-$code.txt"; done
-          cp packaging/INSTALL.txt dist/pkg/
+          cp packaging/INSTALL.txt packaging/THIRD_PARTY_NOTICES.txt LICENSE dist/pkg/
           # tar keeps the executable bits (artifact zips lose them); this is what the install command downloads
-          (cd dist/pkg && tar -czf ../JKSH-FX-mac.tar.gz *.component *.vst3 INSTALL.txt)
+          (cd dist/pkg && tar -czf ../JKSH-FX-mac.tar.gz *.component *.vst3 INSTALL.txt THIRD_PARTY_NOTICES.txt LICENSE)
           rm -rf dist/pkg
           cp packaging/INSTALL.txt dist/
           echo "0.1.$(git rev-list --count HEAD)" > dist/version.txt
