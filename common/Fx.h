@@ -184,6 +184,7 @@ class FxEditor : public juce::AudioProcessorEditor, private juce::Timer {
   Toggle& toggle(const juce::String& id, const juce::String& label);
   MeterBar& meter(MeterBar::Kind k = MeterBar::Level);
   void add(juce::Component& c) { content_.addAndMakeVisible(c); }
+  void update_buttons();  // undo/redo and A/B state (after changing settings from code)
   void refresh(juce::Rectangle<int> r) { content_.repaint(r); }  // repaint part of the panel
   // a panel with a small title, drawn in paint_content
   void section(juce::Graphics&, juce::Rectangle<int>, const juce::String& title) const;
@@ -208,7 +209,6 @@ class FxEditor : public juce::AudioProcessorEditor, private juce::Timer {
   void timerCallback() override;
   void mouseUp(const juce::MouseEvent&) override { commit_in_ = 4; }
   void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override { commit_in_ = 15; }
-  void update_buttons();
   Content content_{*this};
   juce::TextButton undo_{"Undo"}, redo_{"Redo"}, a_{"A"}, b_{"B"}, copy_;
   int commit_in_ = 0;  // ticks until the settings are remembered as an undo step (after a click or scroll)

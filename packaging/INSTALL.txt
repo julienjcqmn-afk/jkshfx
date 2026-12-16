@@ -6,7 +6,7 @@ JKSH FX: eleven mixing plug-ins (any Mac from macOS 12: Apple Silicon and Intel)
   JKSH Echo   tape delay with sync, wow & flutter, ping-pong
   JKSH Verb   reverb: room, hall, plate
   JKSH MultiComp  multiband compressor, up to 4 bands
-  JKSH DeEss  de-esser: split or wideband, relative threshold, lookahead
+  JKSH DeEss  de-esser made for live: zero delay, auto threshold and frequency, bleed guard, presets
   JKSH Gate   gate, expander and ducker with hold, hysteresis and sidechain
   JKSH MultiDrive  multiband saturation: a character and amount per band
   JKSH Filter resonant filter moved by an LFO (tempo sync) and an envelope
@@ -28,7 +28,8 @@ MANUAL INSTALL (if you got this as a download)
       xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/JKSH* ~/Library/Audio/Plug-Ins/VST3/JKSH*
 
 USING THEM
-Logic: Audio FX slot > Audio Units > Jackysheitan > JKSH ...    Ableton: Plug-Ins > Audio Units (or VST3) > Jackysheitan.
+Logic: Audio FX slot > Audio Units > Jackysheitan > JKSH ...    Ableton: Plug-Ins > VST3 (or Audio Units) > Jackysheitan.
+FL Studio: Options > Manage plugins > Find more plugins.    Reaper: FX > search "JKSH".
 JKSH EQ: double-click the curve to add a band, drag points, scroll on a point to change its width (Q),
 right-click a point for its shape, channels (stereo / left / right / mid / side) or to remove it.
 Double-click any knob to reset it. Every window can be resized from its bottom-right corner.

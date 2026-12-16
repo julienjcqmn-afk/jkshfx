@@ -532,6 +532,7 @@ static void test_multiband() {
 
 // ---------- de-esser ----------
 // level change (dB) of tone f in the output, with an optional second tone mixed in
+static void test_deess_live();
 static double de_run(deess::Engine& e, double f, double amp, double f2 = 0, double amp2 = 0, double* g2 = nullptr) {
   const int n = int(SR);
   std::vector<float> a(static_cast<size_t>(n));
@@ -592,6 +593,161 @@ static void test_deess() {
     double err = 0;
     for (size_t i = 96; i < 4096; ++i) err = std::max(err, double(std::abs(a[i] - in[i - 96])));
     check(err < 1e-5, "nothing to reduce: output = input, delayed by the lookahead", err);
+  }
+  test_deess_live();
+}
+
+// ---------- de-esser: the stage features ----------
+// A "voice": 300 Hz body plus a steady high part; "s" bursts of 100 ms every 500 ms. Blocks of 240 samples line up
+// with the bursts. Returns the deepest reduction during the bursts and the shallowest-but-worst outside them
+// (second half of each gap), over the last two seconds.
+struct DeRun { double in_s = 0, between = 0; };
+static DeRun de_voice(deess::Engine& e, double secs, double body, double hi_f, double hi_amp, double s_f, double s_amp,
+                      bool reset = true) {
+  if (reset) e.reset();
+  const int n = int(secs * SR), blk = 240;
+  std::vector<float> a(static_cast<size_t>(blk)), b(static_cast<size_t>(blk));
+  DeRun r;
+  for (int pos = 0; pos < n; pos += blk) {
+    const int ph = pos % 24000;
+    const bool s = ph < 4800;
+    for (int i = 0; i < blk; ++i) {
+      const double t = double(pos + i) / SR;
+      double x = body * std::sin(2 * kPi * 300 * t) + hi_amp * std::sin(2 * kPi * hi_f * t);
+      if (s) x += s_amp * std::sin(2 * kPi * s_f * t);
+      a[size_t(i)] = b[size_t(i)] = float(x);
+    }
+    float* ch[2] = {a.data(), b.data()};
+    const double g = e.process(ch, 2, blk);
+    if (pos < n - int(2 * SR)) continue;
+    if (s && ph >= 2400) r.in_s = std::min(r.in_s, g);
+    if (!s && ph >= 14400) r.between = std::min(r.between, g);
+  }
+  return r;
+}
+// level change (dB, from per-block reduction) of noise through a filter, averaged over the second half
+// (noise high-passed at lo, low-passed at hi; hi 0 = all the way up)
+static double de_noise(deess::Engine& e, double lo, double hi, double amp) {
+  e.reset();
+  Svf a, b;
+  a.set(Svf::HighPass, lo, 0.70710678, 0, SR);
+  if (hi > 0) b.set(Svf::LowPass, hi, 0.70710678, 0, SR);
+  else b.set(Svf::Bell, 1000, 1, 0, SR);  // flat
+  Rng rng(9);
+  const int n = int(SR), blk = 256;
+  std::vector<float> x(static_cast<size_t>(blk)), y(static_cast<size_t>(blk));
+  double sum = 0; int cnt = 0;
+  for (int pos = 0; pos < n; pos += blk) {
+    for (int i = 0; i < blk; ++i) x[size_t(i)] = y[size_t(i)] = float(amp * b.tick(a.tick(rng.next(), 0), 0));
+    float* ch[2] = {x.data(), y.data()};
+    const double g = e.process(ch, 2, blk);
+    if (pos >= n / 2) { sum += g; ++cnt; }
+  }
+  return sum / cnt;
+}
+static void test_deess_live() {
+  std::printf("deess (live)\n");
+  {  // live: no latency even with lookahead set, and nothing reduced = output is the input, sample for sample
+    deess::Params p; p.threshold = 0; p.lookahead_ms = 5; p.live = true;
+    deess::Engine e; e.prepare(SR); e.set(p);
+    check(e.latency() == 0, "live: latency 0 with lookahead 5 ms");
+    Rng rng(4);
+    std::vector<float> a(4096), b(4096);
+    for (auto& v : a) v = 0.1f * rng.next();
+    b = a; const auto in = a;
+    float* ch[2] = {a.data(), b.data()};
+    e.process(ch, 2, 4096);
+    double err = 0;
+    for (size_t i = 0; i < 4096; ++i) err = std::max(err, double(std::abs(a[i] - in[i])));
+    check(err < 1e-5, "live: at rest the output is the input, no delay", err);
+  }
+  deess::Params p; p.auto_threshold = true; p.sensitivity = 50; p.range_db = 10; p.freq = 5000;
+  {  // auto threshold: the "s" bursts are reduced, the voice between them is not, on a loud and on a quiet take
+    deess::Engine e; e.prepare(SR); e.set(p);
+    const auto loud = de_voice(e, 6, 0.25, 7000, 0.005, 7000, 0.2);
+    check(loud.in_s < -3, "auto threshold: \"s\" bursts reduced", loud.in_s);
+    check(loud.between > -0.5, "auto threshold: the voice between them untouched", loud.between);
+    const auto quiet = de_voice(e, 6, 0.025, 7000, 0.0005, 7000, 0.02);
+    check(std::abs(quiet.in_s - loud.in_s) < 1.5, "auto threshold: 20 dB quieter take, same reduction", quiet.in_s);
+    // a singer who is bright all the time: the steady highs are learned as normal and left alone
+    const auto bright = de_voice(e, 8, 0.25, 7000, 0.08, 7000, 0.0);
+    check(bright.between > -1 && bright.in_s > -1, "auto threshold: steady bright voice learned, not reduced", bright.between);
+    deess::Params q = p; q.auto_threshold = false; q.relative = true; q.threshold = -15;
+    deess::Engine f; f.prepare(SR); f.set(q);
+    const auto fixed = de_voice(f, 8, 0.25, 7000, 0.08, 7000, 0.0);
+    check(fixed.between < -1, "(a fixed relative threshold would turn it down)", fixed.between);
+  }
+  {  // auto frequency: moves to where the "s" is, and stays put when it's already right
+    deess::Params q; q.auto_freq = true; q.freq = 4300; q.threshold = -30;
+    deess::Engine e; e.prepare(SR); e.set(q);
+    const double start = e.frequency();
+    de_voice(e, 4, 0.25, 7000, 0.0, 10000, 0.2);
+    check(near(e.frequency(), 10000 * 0.72, 1), "auto frequency: \"s\" at 10 kHz -> high-pass at 7.2 kHz", e.frequency());
+    de_voice(e, 6, 0.25, 7000, 0.0, 5000, 0.2, false);
+    check(near(e.frequency(), 5000 * 0.72, 1), "auto frequency: then a 5 kHz \"s\" -> 3.6 kHz", e.frequency());
+    deess::Engine g; g.prepare(SR); g.set(q);
+    const double s0 = g.frequency();
+    de_voice(g, 4, 0.25, 7000, 0.0, 6000, 0.2);
+    check(near(g.frequency(), s0, 1) && near(start, s0, 1), "auto frequency: \"s\" already in its band -> no move", g.frequency());
+    q.band = true;
+    deess::Engine h; h.prepare(SR); h.set(q);
+    de_voice(h, 4, 0.25, 7000, 0.0, 8400, 0.2);
+    check(near(h.frequency(), 8400, 1), "auto frequency, band detection: centred on the \"s\" (8.4 kHz)", h.frequency());
+  }
+  {  // bleed guard: cymbal-like noise (all the way up) counts far less than an "s" (falls off above 9 kHz)
+    deess::Params q; q.threshold = -20; q.range_db = 24; q.freq = 5000; q.guard = 0;
+    deess::Engine e; e.prepare(SR); e.set(q);
+    const double s_off = de_noise(e, 5000, 9000, 0.6), c_off = de_noise(e, 5000, 0, 0.25);
+    q.guard = 1; e.set(q);
+    const double s_on = de_noise(e, 5000, 9000, 0.6), c_on = de_noise(e, 5000, 0, 0.25);
+    std::printf("    guard off: s %.1f dB, cymbal %.1f dB; on: s %.1f dB, cymbal %.1f dB\n", s_off, c_off, s_on, c_on);
+    check(s_off < -3 && c_off < -3, "guard off: both reduced");
+    check(std::abs(s_on - s_off) < 1.5, "guard on: the \"s\" is still reduced the same", s_on);
+    check(c_on > c_off + 4, "guard on: the cymbal is reduced much less", c_on);
+  }
+  {  // switching split -> wideband while reducing fades over ~20 ms instead of jumping
+    deess::Params q; q.threshold = -40; q.range_db = 12; q.freq = 5000;
+    deess::Engine a, b, w; a.prepare(SR); b.prepare(SR); w.prepare(SR);
+    a.set(q); b.set(q);
+    deess::Params qw = q; qw.split = false; w.set(qw);
+    const int n = 9600, sw = 4800;
+    std::vector<float> s(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) s[size_t(i)] = float(0.3 * std::sin(2 * kPi * 300 * i / SR) + 0.3 * std::sin(2 * kPi * 8000 * i / SR));
+    auto ya = s, yb = s, yw = s, ya2 = s, yb2 = s, yw2 = s;
+    float* ca[2] = {ya.data(), ya2.data()}; float* cb[2] = {yb.data(), yb2.data()}; float* cw[2] = {yw.data(), yw2.data()};
+    a.process(ca, 2, sw); b.process(cb, 2, sw); w.process(cw, 2, sw);
+    a.set(qw);  // a switches; b stays split; w was wideband all along
+    float* ca2[2] = {ya.data() + sw, ya2.data() + sw}; float* cb2[2] = {yb.data() + sw, yb2.data() + sw}; float* cw2[2] = {yw.data() + sw, yw2.data() + sw};
+    a.process(ca2, 2, n - sw); b.process(cb2, 2, n - sw); w.process(cw2, 2, n - sw);
+    double first = 0, full = 0;
+    for (int i = sw; i < sw + 24; ++i) {
+      first = std::max(first, double(std::abs(ya[size_t(i)] - yb[size_t(i)])));
+      full = std::max(full, double(std::abs(yw[size_t(i)] - yb[size_t(i)])));
+    }
+    check(full > 0.05 && first < 0.05 * full, "mode switch: the first 0.5 ms moves less than 5 % of the way", first / full);
+    double late = 0;
+    for (int i = n - 480; i < n; ++i) late = std::max(late, double(std::abs(ya[size_t(i)] - yw[size_t(i)])));
+    check(late < 0.01, "mode switch: after 100 ms it is fully wideband", late);
+  }
+  {  // CPU with everything on (stereo, 48 kHz), compared to the plain de-esser
+    auto time = [](const deess::Params& q) {
+      deess::Engine e; e.prepare(SR); e.set(q);
+      const int n = int(SR) * 20;
+      std::vector<float> a(512), b(512);
+      Rng rng(5);
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int pos = 0; pos < n; pos += 512) {
+        for (int i = 0; i < 512; ++i) a[size_t(i)] = b[size_t(i)] = 0.2f * rng.next();
+        float* ch[2] = {a.data(), b.data()};
+        e.process(ch, 2, 512);
+      }
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    deess::Params q = p; q.auto_freq = true; q.guard = 0.5; q.live = true;
+    const double plain = time(deess::Params{}), all = time(q);
+    std::printf("    20 s of stereo: plain %.0f ms, everything on %.0f ms (%.0fx real time)\n", plain * 1000, all * 1000, 20 / all);
+    const double secs = all;
+    check(secs < 3 * plain, "CPU: everything on costs less than 3x the plain de-esser", secs / plain);
   }
 }
 

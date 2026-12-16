@@ -370,6 +370,31 @@ int main(int argc, char** argv) {
        }},
       {"JKSH DeEss", [] { return std::unique_ptr<FxProcessor>(new des::Processor()); },
        [sr](FxProcessor& p) {
+         // a new instance starts ready for the stage
+         check(p.on("live") && p.on("auto_thr") && p.on("auto_freq") && p.getLatencySamples() == 0,
+               "new instance: live, auto threshold and auto frequency on, no latency");
+         {  // a project saved before the stage features loads with them off (it sounds as it did)
+           auto old = p.apvts.copyState();
+           for (const char* id : {"live", "auto_thr", "sens", "auto_freq", "guard"})
+             if (auto c = old.getChildWithProperty("id", id); c.isValid()) old.removeChild(c, nullptr);
+           juce::MemoryBlock mb;
+           auto xml = old.createXml();
+           xml->setAttribute("plugin", "JKSH DeEss");
+           juce::AudioProcessor::copyXmlToBinary(*xml, mb);
+           auto fresh = std::make_unique<des::Processor>();
+           fresh->setStateInformation(mb.getData(), int(mb.getSize()));
+           check(!fresh->on("live") && !fresh->on("auto_thr") && !fresh->on("auto_freq") && fresh->value("guard") == 0,
+                 "older project: stage features off");
+           juce::MemoryBlock now;
+           p.getStateInformation(now);
+           fresh->setStateInformation(now.getData(), int(now.getSize()));
+           check(fresh->on("live") && fresh->on("auto_freq"), "current project: stage features kept");
+         }
+         // live: lookahead is ignored, nothing is delayed
+         set_param(p, "lookahead", 5);
+         { juce::AudioBuffer<float> d(2, 512); d.clear(); juce::MidiBuffer m; p.processBlock(d, m); }
+         check(p.getLatencySamples() == 0 && measured_latency(p) == 0, "live: 0 latency with lookahead 5 ms", measured_latency(p));
+         set_param(p, "live", 0); set_param(p, "auto_thr", 0); set_param(p, "auto_freq", 0); set_param(p, "guard", 0);
          // a loud 8 kHz tone is turned down by the range; 300 Hz is left alone; latency follows the lookahead
          set_param(p, "freq", 5000); set_param(p, "threshold", -30); set_param(p, "range", 8); set_param(p, "lookahead", 0);
          auto s = run(p, sine(48000, 8000, 0.316f, sr), 512);
@@ -383,6 +408,7 @@ int main(int argc, char** argv) {
          check(p.getLatencySamples() == 96 && measured_latency(p) == 96, "lookahead 2 ms: 96 samples reported and measured",
                measured_latency(p));
          set_param(p, "lookahead", 1); set_param(p, "threshold", -30);
+         set_param(p, "live", 1); set_param(p, "auto_thr", 1); set_param(p, "auto_freq", 1); set_param(p, "guard", 50);
        }},
       {"JKSH Gate", [] { return std::unique_ptr<FxProcessor>(new gte::Processor()); },
        [sr](FxProcessor& p) {
